@@ -1,11 +1,33 @@
 'use strict';
 
 const { spawn } = require('child_process');
+const { AsyncLocalStorage } = require('async_hooks');
+
+const requestContext = new AsyncLocalStorage();
+
+function abortedError() {
+  return Object.assign(new Error('aborted'), { aborted: true });
+}
+
+function currentSignal() {
+  const store = requestContext.getStore();
+  return store && store.signal;
+}
+
+function clientGone() {
+  const signal = currentSignal();
+  return !!(signal && signal.aborted);
+}
 
 function run(cmd, args, opts) {
   opts = opts || {};
   const timeoutMs = opts.timeout || 25000;
+  const signal = opts.signal || currentSignal();
   return new Promise(function (resolve, reject) {
+    if (signal && signal.aborted) {
+      reject(abortedError());
+      return;
+    }
     const child = spawn(cmd, args, {
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -21,6 +43,15 @@ function run(cmd, args, opts) {
       try { killTree(child); } catch (e) {}
       reject(new Error(cmd + ' timeout'));
     }, timeoutMs);
+
+    function onAbort() {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { killTree(child); } catch (e) {}
+      reject(abortedError());
+    }
+    if (signal) signal.addEventListener('abort', onAbort);
 
     child.stdout.on('data', function (d) { out = Buffer.concat([out, d]); });
     child.stderr.on('data', function (d) { err = Buffer.concat([err, d]); });
@@ -67,4 +98,4 @@ function killTree(child) {
   try { process.kill(pid, 'SIGKILL'); } catch (e2) {}
 }
 
-module.exports = { run, killTree };
+module.exports = { run, killTree, requestContext, currentSignal, clientGone, abortedError };

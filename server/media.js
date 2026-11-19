@@ -3,7 +3,7 @@
 const https = require('https');
 const http = require('http');
 const config = require('./config');
-const { run } = require('./proc');
+const { run, currentSignal, abortedError } = require('./proc');
 
 const resolveCache = new Map();
 const searchCache = new Map();
@@ -83,6 +83,7 @@ async function ytdlpRun(extra, opts) {
       }), { timeout: timeout });
     } catch (e) {
       last = e;
+      if (e && e.aborted) throw e;
       if (isMembersOnly(null, e)) throw e;
       // A listed playback client is a real fallback. Listing calls keep the
       // old rule and stop on the first error that is not a bot check.
@@ -794,8 +795,25 @@ function avatarFromBrowse(json) {
 
 function httpsJson(hostname, path, body, timeoutMs, maxBytes) {
   return new Promise(function (resolve, reject) {
+    const signal = currentSignal();
+    if (signal && signal.aborted) {
+      reject(abortedError());
+      return;
+    }
     const payload = body ? JSON.stringify(body) : '';
     const cap = maxBytes || 900000;
+    let settled = false;
+    function finish(err, value) {
+      if (settled) return;
+      settled = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
+      if (err) reject(err);
+      else resolve(value);
+    }
+    function onAbort() {
+      try { req.destroy(); } catch (e) {}
+      finish(abortedError());
+    }
     const req = https.request({
       hostname: hostname,
       path: path,
@@ -818,13 +836,14 @@ function httpsJson(hostname, path, body, timeoutMs, maxBytes) {
         if (size < cap) chunks.push(c);
       });
       res.on('end', function () {
-        try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
-        catch (e) { reject(e); }
+        try { finish(null, JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+        catch (e) { finish(e); }
       });
-      res.on('error', reject);
+      res.on('error', finish);
     });
-    req.on('error', reject);
-    req.setTimeout(timeoutMs || 4000, function () { req.destroy(); reject(new Error('timeout')); });
+    req.on('error', finish);
+    req.setTimeout(timeoutMs || 4000, function () { req.destroy(); finish(new Error('timeout')); });
+    if (signal) signal.addEventListener('abort', onAbort);
     req.write(payload);
     req.end();
   });

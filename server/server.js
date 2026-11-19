@@ -17,7 +17,7 @@ const subscriptions = require('./subscriptions');
 const history = require('./history');
 const prefs = require('./prefs');
 const recommend = require('./recommend');
-const { run } = require('./proc');
+const { run, requestContext, clientGone } = require('./proc');
 
 if (!fs.existsSync(config.DATA_DIR)) fs.mkdirSync(config.DATA_DIR, { recursive: true });
 
@@ -260,6 +260,16 @@ app.disable('x-powered-by');
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: false }));
+
+// A list request that the browser drops should stop its YouTube work
+// so the video the viewer just opened is not stuck behind it.
+app.use(function (req, res, next) {
+  const ac = new AbortController();
+  res.on('close', function () {
+    if (!res.writableEnded) ac.abort();
+  });
+  requestContext.run({ signal: ac.signal }, function () { next(); });
+});
 
 app.use(function (req, res, next) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -667,8 +677,10 @@ app.get('/api/youtube/home', async function (req, res) {
     const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
     const pin = sessionPin(req);
     const wantStats = String(req.query.stats || '') === '1';
+    if (clientGone()) return;
     if (pin) {
       const custom = await recommend.home(pin, n, offset, { stats: wantStats });
+      if (clientGone()) return;
       if (custom) {
         if (wantStats && custom.items && custom.items.length) await media.fillItemStats(custom.items);
         return res.json({
@@ -680,8 +692,10 @@ app.get('/api/youtube/home', async function (req, res) {
         });
       }
     }
+    if (clientGone()) return;
     if (offset > 0) {
       const extra = await media.youtubeHome(n, offset);
+      if (clientGone()) return;
       await media.fillItemStats(extra);
       return res.json({ ok: true, source: 'more', items: extra || [], more: !!(extra && extra.length >= n) });
     }
@@ -702,6 +716,7 @@ app.get('/api/youtube/home', async function (req, res) {
     await media.fillItemStats(items);
     res.json({ ok: true, source: 'popular', items: items || [], more: !!(items && items.length >= 8) });
   } catch (e) {
+    if (clientGone() || (e && e.aborted) || res.writableEnded) return;
     res.status(500).json({ ok: false, error: e.message.slice(0, 180) });
   }
 });

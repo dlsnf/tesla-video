@@ -230,6 +230,25 @@
     for (i = 0; i < jobs.length; i++) netCall(jobs[i].kind, jobs[i].path, jobs[i].body, jobs[i].cb, false);
   }
 
+  // The list page is leaving. Drop every open list request so the watch
+  // page can use the connection immediately.
+  function dropPageLoads() {
+    beginReq();
+    if (relatedTimer) { clearTimeout(relatedTimer); relatedTimer = null; }
+    subsWarmGen++;
+    forgetLive(subsWarmXhr);
+    subsWarmXhr = null;
+    subsWarmId = '';
+    subsWarmPaint = null;
+    if (typeof abortWatchListPrefetch === 'function') abortWatchListPrefetch();
+    pager.busy = false;
+    nextNetHold = false;
+    netParked = [];
+    var pending = netLive.slice();
+    var i;
+    for (i = 0; i < pending.length; i++) forgetLive(pending[i].x);
+  }
+
   tv.get = function (path, cb, essential) { return netCall('GET', path, null, cb, !!essential); };
   tv.post = function (path, body, cb, essential) { return netCall('POST', path, body, cb, !!essential); };
 
@@ -238,6 +257,23 @@
     if (!button) return;
     button.classList.toggle('on', repeatEnabled);
     button.setAttribute('aria-pressed', repeatEnabled ? 'true' : 'false');
+  }
+
+  // Repeat stays on for the same video (seek, restart, the repeat itself).
+  // Moving to another video turns the button off.
+  function otherVideo(src) {
+    var nextId = videoIdFromSrc(src);
+    var curId = videoIdFromSrc(playing) || (watchItem && watchItem.id) || '';
+    if (nextId && curId) return nextId !== curId;
+    return !!(playing && src && playing !== src);
+  }
+
+  function disarmRepeat() {
+    repeatEnabled = false;
+    repeatRunCount = 0;
+    repeatHeld = false;
+    hideRepeatAsk();
+    updateRepeatButton();
   }
 
   function paintAutoplayButton() {
@@ -952,20 +988,17 @@
     return false;
   }
 
-  // 30s and under are not stored. 60s and under use fixed seconds.
-  // Longer videos use a fraction of the duration.
-  var RESUME_SKIP_SEC = 30;
-  var RESUME_ABSOLUTE_MAX_SEC = 60;
-  var RESUME_MIN_SEC = 3;
-  var RESUME_TAIL_SEC = 15;
-  var RESUME_MIN_RATIO = 0.03;
+  // Resume only after a full minute. A saved point under 60 seconds
+  // starts from the beginning. The last 3% still starts over.
+  var RESUME_MIN_SEC = 60;
   var RESUME_TAIL_RATIO = 0.03;
 
   function resumeLimits(dur) {
     dur = parseFloat(dur) || 0;
-    if (!(dur > RESUME_SKIP_SEC)) return null;
-    if (dur <= RESUME_ABSOLUTE_MAX_SEC) return { minPos: RESUME_MIN_SEC, minRemain: RESUME_TAIL_SEC };
-    return { minPos: dur * RESUME_MIN_RATIO, minRemain: dur * RESUME_TAIL_RATIO };
+    if (!(dur > RESUME_MIN_SEC)) return null;
+    var minRemain = dur * RESUME_TAIL_RATIO;
+    if (dur - RESUME_MIN_SEC < minRemain) return null;
+    return { minPos: RESUME_MIN_SEC, minRemain: minRemain };
   }
 
   function resumeSeconds(pos, dur) {
@@ -1162,13 +1195,11 @@
     if (!(pos >= 0)) return;
     var dur = duration || watchItem.duration || 0;
     if (!(dur > 0)) return;
-    if (dur <= RESUME_SKIP_SEC) pos = 0;
-    else {
-      var limits = resumeLimits(dur);
-      if (dur - pos < limits.minRemain) pos = 0;
-      else if (pos < limits.minPos) return;
-      else pos = Math.floor(pos);
-    }
+    var limits = resumeLimits(dur);
+    if (!limits) pos = 0;
+    else if (dur - pos < limits.minRemain) pos = 0;
+    else if (pos < limits.minPos) return;
+    else pos = Math.floor(pos);
     if (!force && pos === lastSavedWatchPos) return;
     if (!force && pos !== 0 && lastSavedWatchPos >= 0 && Math.abs(pos - lastSavedWatchPos) < 5) return;
     lastSavedWatchPos = pos;
@@ -1321,13 +1352,14 @@
     historyGet().forEach(function (x) {
       if (x && x.id === item.id && parseFloat(x.position) > prevPos) prevPos = parseFloat(x.position) || 0;
     });
-    var shortClip = parseFloat(item.duration) > 0 && parseFloat(item.duration) <= RESUME_SKIP_SEC;
-    if (shortClip) item.position = 0;
-    else if (!(parseFloat(item.position) > 0) && prevPos) item.position = prevPos;
+    var clipDur = parseFloat(item.duration) || 0;
+    var cannotResume = clipDur > 0 && !resumeLimits(clipDur);
+    if (cannotResume) item.position = 0;
+    else if (!(parseFloat(item.position) > 0) && prevPos && resumeSeconds(prevPos, clipDur) > 0) item.position = prevPos;
     var h = historyGet().filter(function (x) { return x.id !== item.id; });
     h.unshift(item);
     try { localStorage.setItem('tv_hist', JSON.stringify(h.slice(0, 24))); } catch (e) {}
-    if (shortClip && item.id) setWatchPosition(item.id, 0, item.duration);
+    if (cannotResume && item.id) setWatchPosition(item.id, 0, item.duration);
     var histBody = {
       id: item.id,
       channel_id: item.channel_id || '',
@@ -1337,7 +1369,7 @@
       duration: item.duration || 0,
       uploader: item.uploader || ''
     };
-    if (shortClip) histBody.position = 0;
+    if (cannotResume) histBody.position = 0;
     tv.post('/api/history/watch', histBody, function () {});
     noteHistoryPlaying(item);
   }
@@ -5839,8 +5871,11 @@
     var listSeq = opts.keepSeq ? reqSeq : beginReq();
     hideRepeatAsk();
     hideAutoAsk();
-    repeatRunCount = 0;
-    repeatHeld = false;
+    if (otherVideo(src || (id ? ('https://www.youtube.com/watch?v=' + id) : ''))) disarmRepeat();
+    else {
+      repeatRunCount = 0;
+      repeatHeld = false;
+    }
     stop(true);
     playing = src || (id ? ('https://www.youtube.com/watch?v=' + id) : '');
     paused = true;
@@ -6013,7 +6048,8 @@
     membersShownId = '';
     var useLegacy = !!opts.legacy;
     if (!opts.repeat) hideRepeatAsk();
-    if (!sameSrc && !opts.repeat) {
+    if (!opts.repeat && otherVideo(src)) disarmRepeat();
+    else if (!sameSrc && !opts.repeat) {
       repeatRunCount = 0;
       repeatHeld = false;
     }
@@ -9447,6 +9483,7 @@
 
   function goWatch(id, url, opts) {
     opts = opts || {};
+    if (!stage) dropPageLoads();
     if (!(opts.start > 2) && id) {
       var resumed = resumeFor(id, opts.duration || 0);
       if (resumed.at) opts.start = resumed.at;
