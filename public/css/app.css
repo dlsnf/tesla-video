@@ -527,6 +527,9 @@ body.fs-feed-layer .search-hist-page-n { color: #0f0f0f; }
   flex-wrap: wrap;
   margin: 0 10px 6px 0;
 }
+.bar-group.bar-opts-end { margin-left: auto; flex-wrap: nowrap; }
+.bar-opts-end > .fs-pos { margin: 0 10px 0 0; }
+.bar-opts-end > .back { margin: 0; flex: 0 0 auto; }
 .bar-lab {
   color: #8a8a8a;
   font-size: 0.72rem;
@@ -743,6 +746,31 @@ body.player-fs #btnFs .fs-ico { fill: #2ba640; }
 .yt-hint { color: var(--muted); font-size: 0.78rem; margin-left: 8px; vertical-align: middle; }
 .chips { margin: 0 0 18px; padding-bottom: 2px; margin-top:60px;}
 html.watch-doc .chips { margin-top: 0; }
+.chips {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+}
+.chips-row {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+.chips-row::-webkit-scrollbar { display: none; height: 0; }
+.chips-side {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: flex-start;
+}
+.chips .chip { flex: 0 0 auto; margin-right: 8px; }
+.chips-row .chip:last-child { margin-right: 0; }
+.chips .lib-filter-btn { float: none; margin: 0 0 8px 8px; }
 .chips,
 .lib-tools,
 .watch-tab-search,
@@ -1232,6 +1260,9 @@ body.player-fs .feed-host-drag .more-bar,
 body.player-fs .feed-host-park .ch-hits,
 body.player-fs .feed-host-open .ch-hits,
 body.player-fs .feed-host-drag .ch-hits { display: block; }
+body.player-fs .feed-host-park .chips,
+body.player-fs .feed-host-open .chips,
+body.player-fs .feed-host-drag .chips { display: flex; }
 body.player-fs .feed-host-park .feed-split,
 body.player-fs .feed-host-open .feed-split,
 body.player-fs .feed-host-drag .feed-split { display: table; }
