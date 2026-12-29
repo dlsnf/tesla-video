@@ -62,6 +62,77 @@ html.tv-opening:not(.need-pin) #watchTransition,html.watch-doc.auth-wait:not(.ne
 #chAv:disabled,#chName:disabled{cursor:default}
 #list .ch-hits{scroll-margin-top:12px}
 </style><style>#searchHist .search-hist-head{padding:8px;display:flex;align-items:center;gap:5px}#searchHistTitle{order:-1;flex:1;white-space:nowrap;font-size:13px}#searchHist .search-hist-head button{position:static;padding:0 8px}#searchHistList{max-height:50vh;overflow-y:auto;overscroll-behavior:contain}</style>
+<style>
+.sheet100{position:fixed;inset:0;z-index:2147483646;background:#000a;display:flex;align-items:center;justify-content:center;color:#fff;font-size:16px}
+.sheet100 section{display:flex;flex-direction:column;width:min(94vw,680px);max-height:88vh;overflow:hidden;background:#1b1b1b;border:1px solid #444;border-radius:18px;box-shadow:0 18px 64px #0009}
+.sheet100 nav,.bar100,.row100{display:flex;align-items:center;gap:6px;padding:8px 12px;border-bottom:1px solid #383838}
+.bar100{justify-content:space-between;font-size:19px}.sheet100 nav{overflow:auto}.rows100{padding:12px;overflow:auto;overscroll-behavior:contain}
+.sheet100 button,.sheet100 input,#tools100,.add100{font:inherit;color:#fff;background:#333;border:none;border-radius:10px;min-height:42px;padding:8px 12px;cursor:pointer;margin:2px;white-space:nowrap}
+.sheet100 button.on{background:#fff;color:#111}.sheet100 button:disabled{opacity:.45}.sheet100 input{width:96%}.row100 span,.sheet100 button.play100{flex:1;white-space:normal;text-align:left;background:transparent;overflow-wrap:anywhere}
+.sheet100 button.chapter100{display:block;text-align:left;white-space:normal;width:100%}.row100{padding:6px 0} 
+.yt-thumb-wrap .add100{position:absolute;top:0;right:0;display:grid;place-items:center;width:40px;height:40px;min-height:0;margin:0;padding:0;z-index:5;background:transparent;color:#fff;line-height:0;touch-action:manipulation}
+.add100 svg{filter:drop-shadow(0 1px 2px #000) drop-shadow(0 0 1px #000);pointer-events:none}
+.add100:focus-visible{outline:2px solid white;outline-offset:-4px}
+.add100:active{background:#0005}
+
+.sheet100 section.actions101{width:min(92vw,390px)}
+.actions101 .rows100{padding:6px 10px 10px}
+.actions101 .rows100 button.delete102{color:#ff9393}
+.actions101 .rows100 p{margin:6px 10px 10px;color:#bbb;font-size:14px;overflow-wrap:anywhere}
+.actions101 .rows100 button svg{order:-1;flex:none;width:21px;height:21px;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;pointer-events:none}
+.actions101 .rows100 button{display:flex;align-items:center;gap:12px;text-align:left;width:100%;background:transparent;margin:0;padding:12px;white-space:normal}
+.actions101 .rows100 button:hover,.actions101 .rows100 button:focus-visible,.actions101 .rows100 button:active{background:#ffffff15}
+.cc100{position:absolute;bottom:14%;left:50%;transform:translateX(-50%);width:max-content;max-width:90%;padding:.15em .45em;background:#000c;color:white;font-size:clamp(16px,2.2vw,32px);text-align:center;pointer-events:none;white-space:pre-line;z-index:5}
+.cc100:empty,.yt-card[hidden]{display:none!important}#thumbTime83{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+@supports(content-visibility:auto){.yt-card .yt-card-body{content-visibility:auto;contain-intrinsic-size:auto 90px}}
+
+.sheet100 .library102{box-sizing:border-box;height:min(78vh,560px);max-height:88vh}
+.library102 .bar100,.library102 nav{flex:none;box-sizing:border-box}
+.library102 .bar100{height:62px}
+.library102 .bar100 strong{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sheet100 .library102 nav{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:6px;padding:8px 12px;overflow:hidden}
+.sheet100 .library102 nav button{box-sizing:border-box;margin:0;padding:0 2px;min-width:0;height:42px;font-size:15px;font-weight:600;line-height:1.2}
+.library102 .rows100{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;scrollbar-gutter:stable}
+@media(max-width:650px){
+  .sheet100 .library102 nav{grid-auto-flow:row;grid-template-columns:repeat(3,minmax(0,1fr));padding:6px 8px}
+  .sheet100 .library102 nav button{font-size:clamp(12px,3.9vw,15px)}
+}
+@media(max-height:420px){
+  .sheet100 .library102{height:94vh;max-height:94vh}
+  .library102 .bar100{height:50px}
+}
+
+.library102 .row100{gap:4px}
+.sheet100 .library102 .row100 .play100,.library102 .excluded102{display:flex;align-items:center;gap:12px;min-width:0;flex:1;margin:0;padding:4px;text-align:left;color:inherit}
+.library102 .row100 .frame102{display:grid;place-items:center;flex:none;width:clamp(76px,21vw,128px);aspect-ratio:16/9;overflow:hidden;border-radius:8px;color:#aaa;background:#292929}
+.frame102 img{width:100%;height:100%;object-fit:cover;display:block}
+.library102 .row100 .copy102{min-width:0;flex:1;overflow-wrap:anywhere}
+.copy102 strong{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-weight:600;line-height:1.4}
+.copy102 small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#aaa;margin-top:4px}
+.library102 .row100 .play100:hover{background:#ffffff0d}
+@media(max-width:480px){
+  .library102 .rows100{padding:6px;scrollbar-gutter:auto}
+  .sheet100 .library102 .row100 button{padding:4px 6px;margin:0;min-width:36px;font-size:14px}
+  .sheet100 .library102 .row100 .play100,.library102 .excluded102{gap:8px;padding:2px}
+  .library102 .row100 .frame102{width:clamp(64px,20vw,96px)}
+}
+
+
+[data-fav-title][data-favorite="1"]::before{content:"★";color:#ffd60a;margin-right:.32em;font-weight:700}
+.copy102 strong[data-now="1"]::after{content:" · 지금 재생 중";color:#7ed3ff;font-size:.85em}
+.noImage105::before{content:"▶";position:absolute;inset:0;display:grid;place-items:center;color:#aaa;background:#252525}
+.frame102.noImage105{position:relative}
+.sheet100 .row100 button.more105{background:transparent;color:#fff;font-size:23px;padding:0;min-width:32px}
+.sheet100 .rows100 .favorite105{display:block;margin:4px 0 8px auto}
+
+</style>
+<style>
+#library100{width:48px;height:48px;padding:0;cursor:pointer;touch-action:manipulation}
+.bar-opts-end #library100{flex:0 0 48px;float:none;margin:0 0 0 8px;align-self:center}
+#library100 svg{width:26px;height:26px;display:block;pointer-events:none}
+#library100:focus-visible{outline:2px solid currentColor;outline-offset:-4px}
+#library100:active{opacity:.72}
+</style>
 </head>
 <body class="watch-loading">
 <div id="watchTransition" role="status" aria-label="영상 불러오는 중"><div></div></div>
@@ -170,6 +241,9 @@ html.tv-opening:not(.need-pin) #watchTransition,html.watch-doc.auth-wait:not(.ne
             </span>
           </div>
           <button class="back" id="btnWatchReload" type="button">새로고침</button>
+          <button class="lib-filter-btn" id="library100" type="button" aria-label="내 설정" title="내 설정" aria-haspopup="dialog">
+            <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"><path d="M6 3h12M4 6h16"/><rect x="2" y="9" width="20" height="12" rx="2.5"/><path d="M10 12v6l5-3z" fill="currentColor" stroke="none"/></svg>
+          </button>
         </div>
       </div>
     </div>
@@ -178,7 +252,7 @@ html.tv-opening:not(.need-pin) #watchTransition,html.watch-doc.auth-wait:not(.ne
   <div id="qualityNotice"  role="status" aria-live="polite" hidden></div>
   <audio id="na" autoplay playsinline></audio>
   <div class="stat" id="st" role="status" aria-live="polite">영상을 불러오는 중...</div>
-  <h1 class="watch-title" id="watchH">재생</h1>
+  <button type="button" id="tools100">재생 도구</button><h1 class="watch-title" id="watchH">재생</h1>
   <p class="watch-meta" id="watchMeta"></p>
   <table class="ch-row" id="chRow" style="display:none">
     <tr>
@@ -316,6 +390,6 @@ html.tv-opening:not(.need-pin) #watchTransition,html.watch-doc.auth-wait:not(.ne
 <script src="../config.js?v=133"></script>
 <script src="../js/common.js?v=141"></script>
 <script src="../js/jsmpeg.min.js?v=133"></script>
-  <script src="../js/player.js?v=417"></script>
+  <script src="../js/player.js?v=424"></script>
 </body>
 </html>

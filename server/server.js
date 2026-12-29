@@ -482,6 +482,76 @@ app.get('/api/twitch/callback', async function (req, res) {
 });
 
 app.use('/api', requireAuth);
+function spare100(){
+  try{return Number(/MemAvailable:\s+(\d+)/.exec(fs.readFileSync('/proc/meminfo','utf8'))[1])>=409600 && stream.activeCount()<=1;}catch(_){return false;}
+}
+app.get('/api/tools100/profile',(req,res)=>{
+  const pin=sessionPin(req);
+  if(!favorites.validPin(pin))return res.sendStatus(403);
+  res.set('Cache-Control','no-store').json({ok:true,scope:crypto.createHmac('sha256',scopeSalt100()).update(String(pin)).digest('hex').slice(0,24)});
+});
+function scopeSalt100(){
+  const f=path.join(config.DATA_DIR,'.tv100-scope');
+  if(!fs.existsSync(f))fs.writeFileSync(f,crypto.randomBytes(32),{flag:'wx',mode:0o600});
+  return fs.readFileSync(f);
+}
+app.get('/api/tools100/subs',async(req,res)=>{
+  const pin=sessionPin(req);
+  if(!favorites.validPin(pin))return res.sendStatus(403);
+  try{
+    const subs=subscriptions.readDecorated(pin),at=Math.max(0,parseInt(req.query.offset,10)||0);
+    const jobs=subs.slice(at,at+6),items=new Map();
+    let unavailable=0;
+    async function run100(){
+      while(jobs.length&&!res.destroyed){
+        const c=jobs.shift();
+        const rows=await media.youtubeChannelVideos(c.channel_id,6,c.name,0,{fast:true,passive:true}).catch(()=>[]);
+        if(!rows.length)unavailable++;
+        for(const r of rows)if(r.id&&!r.members)items.set(r.id,r);
+      }
+    }
+    await Promise.all([run100(),run100()]);
+    if(!res.destroyed)res.set('Cache-Control','no-store').json({ok:true,items:[...items.values()].sort((a,b)=>(b.uploaded||0)-(a.uploaded||0)),more:at+6<subs.length,unavailable});
+  }catch(_){res.sendStatus(503);}
+});
+app.get('/api/tools100/captions',async(req,res)=>{
+  const track=media.captionTrack100(req.query.id,req.query.lang);
+  if(!track)return res.sendStatus(404);
+  try{
+    const u=new URL(track);
+    if(!['https://www.youtube.com','https://youtube.com'].includes(u.origin)||u.pathname!=='/api/timedtext'||u.username||u.password)return res.sendStatus(400);
+    const response=await fetch(u,{redirect:'error',signal:AbortSignal.timeout(4500)});
+    if(!response.ok){await response.body?.cancel();return res.sendStatus(404);}
+    const chunks=[];let size=0;
+    for await(const chunk of response.body){
+      if((size+=chunk.length)>1500000)throw Error();
+      chunks.push(chunk);
+    }
+    const events=JSON.parse(Buffer.concat(chunks).toString()).events;
+    const items=events.filter(e=>e&&Array.isArray(e.segs)&&Number.isFinite(e.tStartMs)).slice(0,6000)
+      .map(e=>({at:e.tStartMs/1000,end:(e.tStartMs+Math.min(30000,Number(e.dDurationMs)||3000))/1000,text:e.segs.map(s=>s.utf8||'').join('').trim().slice(0,400)})).filter(e=>e.text).sort((a,b)=>a.at-b.at);
+    res.set('Cache-Control','no-store').json({ok:true,items});
+  }catch(_){res.sendStatus(502);}
+});
+app.get('/api/tools100/story',async(req,res)=>{
+  const r=media.story100(req.query.id,Number(req.query.page));
+  if(!r)return res.sendStatus(404);
+  try{
+    const u=new URL(r);
+    if(u.origin!=='https://i.ytimg.com'||!u.pathname.startsWith('/sb/'+req.query.id+'/')||u.username||u.password)return res.sendStatus(400);
+    const response=await fetch(u,{redirect:'error',signal:AbortSignal.timeout(3000)});
+    if(!response.ok||!/^image\/(jpeg|webp)($|;)/i.test(response.headers.get('content-type')||'')){
+      await response.body?.cancel();return res.sendStatus(404);
+    }
+    const chunks=[];let size=0;
+    for await(const chunk of response.body){
+      if((size+=chunk.length)>960000)throw Error();
+      chunks.push(chunk);
+    }
+    res.set('Cache-Control','private,max-age=300').type(response.headers.get('content-type')).send(Buffer.concat(chunks));
+  }catch(_){res.sendStatus(502);}
+});
+
 
 app.get('/api/youtube/status', function (req, res) {
   res.json({
@@ -990,6 +1060,8 @@ app.get('/api/media/info', async function (req, res) {
       type: info.type,
       id: info.id,
       title: info.title,
+      story:info.story100?{rows:info.story100.rows,cols:info.story100.cols,step:info.story100.step,count:info.story100.pages.length}:null,
+      parallel100:spare100(),chapters:info.chapters||[],languages:Object.keys(info.tracks100||{}),
       duration: info.duration,
       isLive: info.isLive,
       uploader: info.uploader,

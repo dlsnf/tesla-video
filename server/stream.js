@@ -514,6 +514,10 @@ function attachWsStream(ws, input, quality, start, extra) {
   let lookup, cacheAge;
   const selectedAt = Date.now();
   let resolvedAt, recoveredAt, deniedAt;
+  if(!(extra && extra.parallel) && media.classify){
+    const selected=media.classify(input);
+    if(selected && selected.type==='youtube')require('./resolver').select100('youtube|'+selected.id+'|'+(parseInt(quality,10)||480));
+  }
   media.resolveSource(input, quality, false, (mode,age)=>{lookup=mode;cacheAge=age;}).then(function (info) {
     if (closed || ws.readyState !== 1) { cleanup(); return; }
     resolvedAt = Date.now();
@@ -602,7 +606,7 @@ function attachWsStream(ws, input, quality, start, extra) {
       cur.stdout.on('data', function (chunk) {
         if (!streamDebugSent) {
           const now = Date.now();
-          console.log('TV94 output',legacySeek?'legacy':parseStart(start)>2?'seek':'start',resolvedAt-selectedAt,now-resolvedAt);
+          console.log('TV100 output',legacySeek?'legacy':parseStart(start)>2?'seek':'start',resolvedAt-selectedAt,now-resolvedAt);
           console.log('TV46 first '+(lookup||'unknown')+' '+(resolvedAt-selectedAt)+' '+
             (deniedAt ? deniedAt-resolvedAt : 0)+' '+(recoveredAt && deniedAt ? recoveredAt-deniedAt : 0)+' '+
             (now-(recoveredAt||resolvedAt))+' '+(now-selectedAt));

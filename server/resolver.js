@@ -221,6 +221,27 @@ def lookup(args,expanded=False):
                 raise CheckUnavailable('invalid selection')
         keys='id title duration is_live uploader channel channel_id uploader_avatar_url view_count timestamp upload_date comment_count thumbnail availability width height url http_headers vcodec acodec requested_formats requested_downloads'.split()
         small={k:info[k] for k in keys if k in info}
+        small['chapters']=[{'title':str(c.get('title') or '')[:100],'start_time':c.get('start_time')} for c in (info.get('chapters') or [])[:150] if isinstance(c,dict)]
+        for grid in (info.get('formats') or []):
+            if grid.get('protocol')!='mhtml' or not grid.get('fragments'):continue
+            cols,rows=grid.get('columns'),grid.get('rows')
+            if not all(isinstance(n,int) and 0<n<=20 for n in (cols,rows)):continue
+            fragments=grid['fragments'][:60]
+            urls=[v.get('url') for v in fragments]
+            seconds=fragments[0].get('duration') or 0
+            if not seconds or not all(isinstance(u,str) and u.startswith('https://i.ytimg.com/sb/') and len(u)<1800 for u in urls):continue
+            step=1/grid['fps'] if grid.get('fps') else seconds/(cols*rows)
+            small['story100']={'rows':rows,'cols':cols,'step':step,'pages':urls}
+            break
+        small['tracks100']={}
+        for group in ('subtitles','automatic_captions'):
+            for lang,tracks in (info.get(group) or {}).items():
+                code=lang.split('-')[0]
+                if code not in ('ko','en') or code in small['tracks100']: continue
+                for track in (tracks or []):
+                    if track.get('ext')=='json3' and track.get('url'):
+                        small['tracks100'][code]=track['url']
+                        break
         # The Node consumer only reads these fields from selected tracks.
         for group in ('requested_formats','requested_downloads'):
             tracks=small.get(group)
@@ -388,6 +409,21 @@ function warm(useVOD=worker ? worker.useVOD : true){
 }
 // Login may import Python modules, but never requests a sample video.
 // The first selection owns the worker even when its imports are still running.
+// A new exclusive video socket supersedes prior exclusive selections only.
+let foreground100='';
+function select100(key){
+  const old=foreground100;
+  foreground100=key;
+  for(let i=waiting.length-1;i>=0;i--){
+    const t=waiting[i];
+    if(t.key===key){waiting.splice(i,1);waiting.unshift(t);break;}
+  }
+  if(!old || old===key)return;
+  const i=waiting.findIndex(t=>t.key===old);
+  if(i>=0){const t=waiting.splice(i,1)[0];clearTimeout(t.timer);t.reject(Object.assign(new Error('superseded'),{aborted:true}));}
+  const w=worker;
+  if(w && w.job && w.key100===old && !w.background){w.cancelled=true;stop(w);}
+}
 function prioritize(key){
 
   const w=worker;
@@ -406,27 +442,27 @@ function releaseSlot(){
   clearTimeout(next.timer);
   next.accept();
 }
-async function resolve(args,background) {
+async function resolve(args,background,key) {
   const entered=Date.now();
   if(active){
     if(background)throw new Error('preparation skipped');
     if(waiting.length>=4)throw new Error('lookup queue timeout');
     await new Promise((accept,reject)=>{
-      const ticket={accept};
+      const ticket={accept,reject,key};
       ticket.timer=setTimeout(()=>{
         const at=waiting.indexOf(ticket);
         if(at<0)return;
         waiting.splice(at,1);
         reject(new Error('lookup queue timeout'));
       },33000);
-      waiting.push(ticket);
+      if(key && key===foreground100)waiting.unshift(ticket);else waiting.push(ticket);
     });
     console.log('TV52 queued_ms '+(Date.now()-entered));
   }else active=true;
-  try { return await perform(args,background,entered); }
+  try { return await perform(args,background,entered,key); }
   finally { releaseSlot(); }
 }
-async function perform(args,background,entered) {
+async function perform(args,background,entered,key) {
   const start=Date.now();
   const budget=35000-(start-entered);
   if(budget<2000)throw new Error('lookup timeout');
@@ -435,6 +471,7 @@ async function perform(args,background,entered) {
   let w=warm(useVOD);
   if(w && w.useVOD!==useVOD) throw new Error('worker busy');
   if(w && !w.job){
+    w.key100=key;
     w.promoted=false;
     w.background=background || null;
     clearTimeout(w.idle);
@@ -498,4 +535,4 @@ async function perform(args,background,entered) {
 process.on('exit',()=>stop(worker));
 // Do not fetch an unrelated video before a viewer chooses one.
 function startIdle(){}
-module.exports={warm,resolve,prioritize,startIdle};
+module.exports={warm,resolve,prioritize,startIdle,select100};

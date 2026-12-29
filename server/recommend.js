@@ -231,13 +231,14 @@ function withTimeout(promise, ms) {
   });
 }
 
-function runJobs(jobs) {
+function runJobs(jobs,early) {
   const slots = new Array(jobs.length);
   var next = 0;
   var pending = 0;
   var stop = false;
   if (!jobs.length) return Promise.resolve(slots);
   return new Promise(function (resolve) {
+    let flush100;
     const timer = setTimeout(function () {
       stop = true;
       resolve(slots);
@@ -255,7 +256,18 @@ function runJobs(jobs) {
         const i = next++;
         pending += 1;
         withTimeout(jobs[i].run(), JOB_MS).then(function (value) {
+          if(stop)return;
           slots[i] = value;
+          if(early && !flush100 && slots.filter(x=>x && x.items && x.items.length).length>=Math.min(2,jobs.length)){
+            flush100=setTimeout(()=>{
+              if(stop||!pending)return;
+              stop=true;
+              clearTimeout(timer);
+              // Preserve late channels for the next page, reusing the in-flight read.
+              jobs.forEach((job,j)=>{if(!(j in slots))job.src.fastPick=false;});
+              resolve(slots);
+            },120);
+          }
           pending -= 1;
           pump();
           finish();
@@ -439,7 +451,7 @@ async function extend(state, skip, mode) {
     if (mode !== 'fast' && mode !== 'rest') state.exhausted = true;
     return 0;
   }
-  const slots = await runJobs(jobs);
+  const slots = await runJobs(jobs, mode==='fast');
   const grouped = { sub: [], similar: [], favch: [] };
   slots.forEach(function (payload, i) {
     const job = jobs[i];

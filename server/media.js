@@ -361,7 +361,7 @@ function cacheGet(map, key, ttl) {
 }
 
 function cacheSet(map, key, value) {
-  const cap = map === resolveCache ? 48 : map === commentCache ? 48 : 640;
+  const cap = map === resolveCache ? 48 : map === commentCache ? 32 : 320;
   if (!map.has(key) && map.size >= cap) map.delete(map.keys().next().value);
   const ts=Date.now();
   map.set(key, {ts,value,until:map===resolveCache ? ts+sourceTTL(value,ts) : undefined});
@@ -436,7 +436,7 @@ async function resolveSourceFresh(classified, q, key,background) {
       '--ignore-config', '--no-playlist', '--simulate', '--js-runtimes', 'node:' + process.execPath,
       '--socket-timeout', '8', '--retries', '1', '--extractor-retries', '0',
       '-f', selector, '-J', classified.pageUrl
-    ],background ? key : null).catch(function (err) {
+    ],background ? key : null,key).catch(function (err) {
       if (err.aborted) throw err;
       if (isMembersOnly(null, err)) throw new Error('회원전용 영상입니다');
       if (/timeout|timed out/i.test(err.message)) throw new Error('영상 주소 확인 timeout');
@@ -496,6 +496,8 @@ async function resolveSourceFresh(classified, q, key,background) {
     info = {
       type: classified.type,
       id: d.id || classified.id,
+      chapters: (Array.isArray(d.chapters)?d.chapters:[]).filter(c=>c && Number.isFinite(c.start_time) && c.start_time>=0).slice(0,150).map(c=>({at:c.start_time,title:String(c.title||'').slice(0,100)})),
+      story100:d.story100,tracks100:d.tracks100||{},
       title: d.title || classified.id,
       duration: parseInt(d.duration, 10) || 0,
       isLive: !!d.is_live,
@@ -2157,7 +2159,11 @@ function channelPageUrl(channelId) {
   return '';
 }
 
-async function youtubeChannelVideos(channelId, limit, name, offset, opts) {
+function youtubeChannelVideos(channelId,limit,name,offset,opts={}) {
+  const ticket=JSON.stringify([channelId,limit,name,offset,!!opts.fast,!!opts.preview,!!opts.passive,opts.stamp]);
+  return once('channel100|'+ticket,()=>requestContext.run({},()=>channelRead100(channelId,limit,name,offset,opts)));
+}
+async function channelRead100(channelId, limit, name, offset, opts) {
   opts = opts || {};
   const n = Math.min(Math.max(parseInt(limit, 10) || 4, 1), 40);
   const off = Math.max(0, parseInt(offset, 10) || 0);
@@ -2253,7 +2259,22 @@ async function twitchStatus(channel) {
   }
 }
 
+function captionTrack100(id,lang){
+  if(!/^[a-zA-Z0-9_-]{11}$/.test(id)||!['ko','en'].includes(lang))return;
+  for(const entry of resolveCache.values()){
+    const v=entry.value;
+    if(v.id===id && entry.until>Date.now() && v.tracks100 && v.tracks100[lang])return v.tracks100[lang];
+  }
+}
 module.exports = {
+  captionTrack100,
+  story100(id,page){
+    if(typeof id!=='string'||!/^[a-zA-Z0-9_-]{11}$/.test(id)||!Number.isInteger(page)||page<0||page>=60)return;
+    for(const entry of resolveCache.values()){
+      const v=entry.value;
+      if(v.id===id&&entry.until>Date.now()&&v.story100)return v.story100.pages[page];
+    }
+  },
   classify,
   allowedSource,
   isTestSource,
