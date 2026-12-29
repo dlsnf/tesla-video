@@ -22,6 +22,119 @@
     window.addEventListener('pageshow', scrollWatchTop);
   }
   var player = null, playing = null, quality = 360, fps = 24, vbrLow = true, streamFormat = '134+140', startAt = 0;
+  var speed83 = 1, attempt83 = null, thumbs83 = [], thumbCanvas83, thumbAt83 = -10;
+  var manualBuffer83 = false, lastNetwork83 = 0, boostUntil83 = 0;
+  function rate83() { return isLive ? 1 : speed83; }
+  function saved83() {
+    try {
+      var q = Number(localStorage.getItem('tv83Quality'));
+      if (q === 480 || q === 720) return q;
+    } catch (_) {}
+    return 360;
+  }
+  quality = saved83();
+  function tune83() {
+    var now = Date.now();
+    if (manualBuffer83 || isLive || now - lastNetwork83 < 1500) return;
+    lastNetwork83 = now;
+    var conn = typeof navigator !== 'undefined' && navigator.connection || {};
+    if (rebuffering) boostUntil83 = now + 60000;
+    var weak = /^(slow-2g|2g|3g)$/.test(conn.effectiveType) || conn.rtt > 400 || boostUntil83 > now;
+    bufTarget = Math.min(60, Math.round((conn.saveData ? 12 : weak ? 42 : 24) * rate83()));
+  }
+  function stats83() {
+    try {
+      var d = JSON.parse(localStorage.getItem('tv83Stats'));
+      if (d && d.since > Date.now()-7*86400000 && d.since <= Date.now() && d.by && typeof d.by === 'object' &&
+          [360,480,720].every(function(q){
+            var r = d.by[q];
+            return !r || ['ok','fail','ms','info','stream','denied','recovered'].every(function(k){
+              return typeof r[k] === 'number' && isFinite(r[k]) && r[k]>=0;
+            });
+          })) return d;
+    } catch (_) {}
+    return {since:Date.now(),by:{}};
+  }
+  function begin83(at) {
+    attempt83 = {at:at || Date.now(), q:quality, info:0, stream:0};
+  }
+  function end83(ok) {
+    var a = attempt83;
+    if (!a) return;
+    attempt83 = null;
+    var d = stats83(), r = d.by[a.q] || {ok:0,fail:0,ms:0,info:0,stream:0,denied:0,recovered:0};
+    if (ok) {
+      r.ok++;
+      r.ms += Math.max(0,Date.now()-a.at);
+    } else r.fail++;
+    r.info += a.info;
+    r.stream += a.stream;
+    if (a.info || a.stream) { r.denied++; if (ok) r.recovered++; }
+    d.by[a.q] = r;
+    try {
+      localStorage.setItem('tv83Stats',JSON.stringify(d));
+      if (!autoQuality && !isLive) {
+        if (ok) localStorage.setItem('tv83Quality',String(a.q));
+        else if (a.q === saved83()) localStorage.removeItem('tv83Quality');
+      }
+    } catch (_) {}
+    show83();
+  }
+  function show83() {
+    var el = $('metrics83');
+    if (!el) return;
+    var d = stats83(), lines = [];
+    [360,480,720].forEach(function(q) {
+      var r = d.by[q];
+      if (!r) return;
+      lines.push(q+'p · 성공 '+r.ok+' · 실패 '+r.fail+' ('+(100*r.fail/(r.ok+r.fail)).toFixed(1)+'%) · 성공 평균 '+(r.ok ? (r.ms/r.ok/1000).toFixed(2)+'초' : '—')+
+        '\n403 응답 · 정보 '+r.info+' / 스트림 '+r.stream+' · 자동 복구 '+r.recovered+'/'+r.denied+(r.denied?' ('+Math.round(r.recovered*100/r.denied)+'%)':''));
+    });
+    el.textContent = lines.join('\n\n') || '기록 없음';
+  }
+  function changeSpeed83() {
+    if (isLive || !stageFrameReady || !player || !player.audioOut || prerolling || rebuffering || seamPlayer || ended) return;
+    var out = player.audioOut, resume = !paused && !out._held;
+    if (resume && !audioContextRunning(out)) return;
+    if (resume) parkScheduledAudio(out);
+    speed83 = speed83 === 1 ? 1.25 : speed83 === 1.25 ? 1.5 : speed83 === 1.5 ? 2 : 1;
+    if (resume) scheduleHeldAudio(out);
+    $('speed83').textContent = speed83+'×';
+    lastNetwork83 = 0;
+  }
+  function capture83() {
+    if (!stage || !stageFrameReady || isLive || paused || seeking || document.hidden || !playing) return;
+    var at = currentPos();
+    if (!isFinite(at) || Math.abs(at-thumbAt83)<4) return;
+    thumbAt83 = at;
+    try {
+      if (!thumbCanvas83) {
+        thumbCanvas83 = document.createElement('canvas');
+        thumbCanvas83.width = 128;
+        thumbCanvas83.height = 72;
+      }
+      thumbCanvas83.getContext('2d').drawImage(stage,0,0,128,72);
+      thumbs83.push({at:at,url:thumbCanvas83.toDataURL('image/jpeg',0.55)});
+      if (thumbs83.length>24) thumbs83.shift();
+    } catch (_) {}
+  }
+  function preview83(at) {
+    var box = $('thumb83');
+    if (!box) return;
+    box.hidden = at == null;
+    if (box.hidden) return;
+    var best = null, dist = 2.5;
+    thumbs83.forEach(function(t){ var delta=Math.abs(at-t.at); if (delta<dist) {best=t;dist=delta;} });
+    $('thumbTime83').textContent = fmtPlayClock(at);
+    $('thumbImg83').hidden = !best;
+    if (best) $('thumbImg83').src = best.url;
+  }
+  if ($('speed83')) $('speed83').onclick = changeSpeed83;
+  if ($('reset83')) $('reset83').onclick = function(){
+    try { localStorage.removeItem('tv83Stats'); } catch (_) {}
+    show83();
+  };
+  show83();
   var preservedStageFrame = '';
   var stageFrameReady = false, stagePrerollReady = false;
   var duration = 0, isLive = false, fpsCount = 0, lastFps = 0;
@@ -323,6 +436,7 @@
     var previous = autoQuality;
     if (enabled && qualityPrep) cancelQualityPrep();
     autoQuality = enabled;
+    if (enabled) { try { localStorage.removeItem('tv83Quality'); } catch (_) {} }
     autoQualityTouched = true;
     autoQualityLoaded = true;
     autoQualityUpSince = 0;
@@ -363,7 +477,10 @@
       if (autoplayLoaded) return;
       autoplayLoaded = true;
       autoplayNext = !!(d && d.ok && d.autoplayNext);
-      if (!autoQualityTouched) autoQuality = !!(d && d.ok && d.autoQuality === true);
+      if (!autoQualityTouched) {
+        autoQuality = !!(d && d.ok && d.autoQuality === true) && quality < 720;
+        if (autoQuality) { try { localStorage.removeItem('tv83Quality'); } catch (_) {} }
+      }
       autoQualityLoaded = true;
       paintAutoplayButton();
       paintAutoQualityButton();
@@ -4734,7 +4851,7 @@
       }
     } catch (e) {}
     if (!(device > 0)) device = 0;
-    return device + parkedAudioSec(pl && pl.audioOut);
+    return device * (out && out._tvRate || 1) + parkedAudioSec(pl && pl.audioOut);
   }
 
   function rememberHeard(t) {
@@ -4765,7 +4882,7 @@
       if (ahead < 0) ahead = 0;
       // currentTime is when the sample enters the output device. The picture
       // has to wait out the device delay or it leads the sound that is heard.
-      var heard = out._schedEndMedia - ahead - speakerDelaySec();
+      var heard = out._schedEndMedia - (ahead + speakerDelaySec()) * (out._tvRate || 1);
       return heard > 0 && isFinite(heard) ? heard : 0;
     } catch (e) { return 0; }
   }
@@ -4794,7 +4911,7 @@
 
   function pauseSilentClock() {
     if (!(silentClockFrom > 0)) return;
-    silentClockBase = silentClockBase + (Date.now() - silentClockFrom) / 1000;
+    silentClockBase = silentClockBase + (Date.now() - silentClockFrom) * rate83() / 1000;
     silentClockFrom = -1;
   }
 
@@ -4805,7 +4922,7 @@
   function silentHeard() {
     if (!silentClockFrom || audioContextRunning()) return 0;
     var t = silentClockBase;
-    if (silentClockFrom > 0 && !paused && !prerolling) t += (Date.now() - silentClockFrom) / 1000;
+    if (silentClockFrom > 0 && !paused && !prerolling) t += (Date.now() - silentClockFrom) * rate83() / 1000;
     if (!isLive && duration > startAt) {
       var cap = duration - startAt;
       if (t > cap) t = cap;
@@ -5198,7 +5315,7 @@
   // A long pause already uses the buffered reconnect path after 60s.
   // Release only a held VOD transport, never the decoded data or position.
   function releaseIdleVod() {
-    if (!paused || !pauseWall || Date.now() - pauseWall < 90000 ||
+    if (!paused || !pauseWall || Date.now() - pauseWall < (packedAhead() >= 12 && audioAheadSec() >= 12 ? 61000 : 90000) ||
         !playing || !player || !streamHeld || !stageFrameReady || !(duration > 0) ||
         isLive || ended || streamEnded || prerolling || rebuffering || pipePending ||
         seamPlayer || nextVidBusy || nextNetHold || recoveringStream || !videoStartWall ||
@@ -5507,6 +5624,18 @@
       done(preparedNext.item);
       return;
     }
+    var active = fetchNextPlaybackItem.pending;
+    var channel83 = watchSubChannel();
+    if (active && active.seq === playReq && active.ch === channel83 && Date.now()-active.at<5000) {
+      active.callbacks.push(done);
+      return;
+    }
+    active = fetchNextPlaybackItem.pending = {seq:playReq,ch:channel83,at:Date.now(),callbacks:[done]};
+    done = function(item) {
+      if (fetchNextPlaybackItem.pending === active) fetchNextPlaybackItem.pending = null;
+      var callbacks = active.callbacks.splice(0);
+      for (var j=0;j<callbacks.length;j++) callbacks[j](item);
+    };
     var currentId = qsVal('v') || (watchItem && watchItem.id) || '';
     var sameItem = !!(watchItem && watchItem.id === currentId);
     var subChannelId = watchSubChannel();
@@ -5744,6 +5873,7 @@
   }
 
   function applyStreamHold() {
+    tune83();
     if (nextNetHold) {
       sendStreamCtrl(true);
       return;
@@ -5863,12 +5993,18 @@
     } catch (e) { return 0; }
   }
 
-  function hardenBits(dec) {
+  function hardenBits(dec, historyBytes) {
     if (!dec || !dec.bits || dec.bits.__keep) return;
     var bits = dec.bits;
     bits.__keep = true;
-    bits.evict = function () {
+    bits.evict = function (incoming) {
       var consumed = this.index >> 3;
+      if (historyBytes && !isLive) {
+        if (incoming && this.byteLength + incoming <= this.bytes.length) return;
+        var spare = Math.max(0, this.bytes.length - (this.byteLength-consumed) - (incoming || 0));
+        consumed -= Math.min(consumed, historyBytes, spare);
+        if (!consumed) return;
+      }
       // A full buffer still holds audio or video we have not played.
       // Discarding it is what freezes the picture and forces a reload.
       if (consumed > 0 && this.byteLength > consumed) {
@@ -5885,7 +6021,7 @@
     };
     bits.appendSingleBuffer = function (buf) {
       buf = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
-      this.evict();
+      this.evict(buf.length);
       var room = this.bytes.length - this.byteLength;
       if (room < buf.length && this.resize) {
         var need = this.byteLength + buf.length;
@@ -6369,6 +6505,13 @@
     }
     pendingSeekRatio = null;
     if (!opts.recovery) prerollRecoveryCount = 0;
+    if (!opts.recovery || !attempt83) begin83(opts.selected83);
+    if (!sameSrc) {
+      thumbs83 = []; thumbAt83 = -10;
+      qualityMemo83 = {};
+      if ($('thumbImg83')) $('thumbImg83').removeAttribute('src');
+    }
+    preview83(null);
     var playSeq = beginPlay();
     preparedNext=null;
     var listSeq = beginReq();
@@ -6490,6 +6633,9 @@
           return;
         }
         watchDetailLoading = false;
+        if (attempt83 && (code===403 || /\b403\b/.test(String(info && info.error)))) attempt83.info++;
+        end83(false);
+        clearFailed83();
         setStatus('영상을 재생할 수 없습니다. ' + streamFailureReason(info && info.error) + ' [영상 정보]');
         if ($('npTitle')) $('npTitle').textContent = '재생할 수 없음';
         if ($('watchH')) $('watchH').textContent = '재생할 수 없음';
@@ -7072,7 +7218,7 @@
       if (!(this._schedEndMedia > 0) || this._schedEndCtx == null || !this.context) return 0;
       var ahead = this._schedEndCtx - this.context.currentTime;
       if (ahead < 0) ahead = 0;
-      var heard = this._schedEndMedia - ahead;
+      var heard = this._schedEndMedia - ahead * (this._tvRate || 1);
       return heard > 0 && isFinite(heard) ? heard : 0;
     };
     WA.prototype.play = function (rate, left, right) {
@@ -7146,6 +7292,8 @@
       if (Math.abs(this.gain.gain.value - this.volume) > 0.01) this.gain.gain.value = this.volume;
       src._mediaAt = audioMediaCursor;
       src._ctxAt = when;
+      src._tvRate = this._tvRate = rate83();
+      src.playbackRate.value = src._tvRate;
       src._dur = dur;
       var out = this;
       src.onended = function () {
@@ -7158,7 +7306,7 @@
         }
       };
       try { src.start(when); } catch (e3) { try { src.start(now); } catch (e4) {} }
-      this.startTime += dur;
+      this.startTime += dur / src._tvRate;
       audioMediaCursor += dur;
       // Anchors describe audio that has been started on the device, not
       // audio still sitting in the preroll queue.
@@ -7319,9 +7467,22 @@
     failStartupLoad();
   }
 
+  function clearFailed83() {
+    if (qualityPrep) cancelQualityPrep();
+    if (seekDebounce) clearTimeout(seekDebounce);
+    seekDebounce = pendingSeekSec = pendingSeekOpts = pendingSeekRatio = null;
+    preparedNext = null;
+    qualityMemo83 = {};
+    seeking = false;
+    preview83(null);
+    if (quality > 360 && !autoQuality) { quality = 360; paintQualityButtons(); }
+  }
+
   function failStartupLoad() {
     clearStartupLoadWatch();
     if (!playing || ended || videoStartWall || stageFrameReady || netBytes > 0 || (prerolling && player)) return;
+    end83(false);
+    clearFailed83();
     attemptedPlaySrc = playing;
     attemptedPlayAt = startAt || 0;
     beginPlay();
@@ -7360,6 +7521,8 @@
     ++playReq;
     discardReads('/api/media/info?');
     var failedMessage = msg || lastStreamErr;
+    end83(false);
+    clearFailed83();
     attemptedPlaySrc = playing;
     attemptedPlayAt = startAt || 0;
     watchDetailLoading = false;
@@ -8040,7 +8203,7 @@
         if (this === player) holdSilentAudio(this.audioOut);
         var queued = queuedAudio(this);
         if (this === player && !audioContextRunning(this.audioOut)) queued += pendingAudioSec(this.audioOut);
-        var queueTarget = resumePending ? 0.15 : AUDIO_QUEUE_SEC;
+        var queueTarget = (resumePending ? 0.15 : AUDIO_QUEUE_SEC) * rate83();
         var n2 = 0;
         while (queued < queueTarget && n2 < 24) {
           n2++;
@@ -8151,8 +8314,8 @@
         },
         onVideoDecode: function () { if (gen === streamGen) noteVideoFrame(); }
       });
-      hardenBits(player.audio);
-      hardenBits(player.video);
+      hardenBits(player.audio, 393216);
+      hardenBits(player.video, 16777216);
       restoreStageFrame();
       if (player.audioOut) {
         player.audioOut.startTime = 0;
@@ -8184,6 +8347,11 @@
     clearStartupLoadWatch();
     startupPauseHeld = false;
     if (videoStartWall) return;
+    end83(true);
+    if ($('speed83')) {
+      $('speed83').disabled = !!isLive;
+      $('speed83').textContent = rate83()+'×';
+    }
     videoStartWall = Date.now();
     if(tvClock)tvClock.mark('start');
     fitStage();
@@ -8214,6 +8382,7 @@
     updateStageLoader('');
     var now = Date.now();
     if (now - lastFps >= 1000) {
+      capture83();
       $('npFps').textContent = outHeight() + 'p · ' + fps + 'fps · ' + fpsCount + ' FPS';
       fpsCount = 0;
       lastFps = now;
@@ -8568,8 +8737,8 @@
       seamPlayer.audioOut.volume = 0;
       try { if (seamPlayer.audioOut.gain) seamPlayer.audioOut.gain.gain.value = 0; } catch (eGain) {}
     }
-    hardenBits(seamPlayer.audio);
-    hardenBits(seamPlayer.video);
+    hardenBits(seamPlayer.audio, 393216);
+    hardenBits(seamPlayer.video, 16777216);
     try {
       seamPlayer.wantsToPlay = true;
       seamPlayer.paused = false;
@@ -8712,6 +8881,7 @@
               return;
             }
             if (msg.type === 'error' && prerolling && !/지정한 위치의 영상/.test(sm)) {
+              if (attempt83 && /\b403\b/.test(sm)) attempt83.stream++;
               if (retryInitialSource(sm)) return;
               failPreroll(sm);
               return;
@@ -8887,7 +9057,7 @@
         var rate = buf ? buf.sampleRate : 0;
         var when = src._ctxAt;
         if (buf && rate > 0 && isFinite(src._mediaAt) && when != null && isFinite(when)) {
-          var skip = now - when;
+          var skip = (now - when) * (src._tvRate || 1);
           var from = skip > 0 ? Math.floor(skip * rate) : 0;
           if (from < 0) from = 0;
           if (from < buf.length) {
@@ -9066,8 +9236,46 @@
     audioMediaCursor += count * dt;
   }
 
+  // Only reposition after validating both tracks, including padding and GOP type.
+  function rewindPoint(target) {
+    if (!player || !player.video || !player.audio || !player.audioOut || !playing ||
+        isLive || ended || (streamEnded && !tailCoversTitle()) || prerolling || rebuffering ||
+        recoveringStream || soundResyncing || needStreamRestart || !stageFrameReady || videoFail >= 4) return null;
+    var rel = target - startAt, delta = currentPos() - target;
+    if (!(delta > 0.2 && delta <= 12 && rel > 0.1)) return null;
+    var v = player.video, a = player.audio, vb = v.bits, ab = a.bits;
+    if (!vb || !ab || !vb.bytes || !ab.bytes || ab.index % 8 || v.collectTimestamps ||
+        a.collectTimestamps || !v.hasSequenceHeader || a.sampleRate !== 44100 ||
+        !(v.frameRate >= 20 && v.frameRate <= 31) || !isFinite(a.decodedTime) || !isFinite(v.decodedTime)) return null;
+    var dt = 1152 / 44100, n = Math.ceil((a.decodedTime - rel) / dt) + 2;
+    if (n < 2 || n > 1100) return null;
+    var ap = ab.index / 8, d = ab.bytes;
+    for (var k = 0; k < n; k++) {
+      var p = ap - 626;
+      if (p < 0) return null;
+      if (d[p] !== 255 || d[p+1] !== 253 || (d[p+2] & 254) !== 160) {
+        p--;
+        if (p < 0 || d[p] !== 255 || d[p+1] !== 253 || (d[p+2] & 254) !== 162) return null;
+      }
+      ap = p;
+    }
+    d = vb.bytes;
+    var frames = 0, end = Math.floor(vb.index / 8);
+    for (var i = end - 6; i >= Math.max(0,end-16777216); i--) {
+      if (d[i] || d[i+1] || d[i+2] !== 1 || d[i+3]) continue;
+      var type = (d[i+5] >> 3) & 7;
+      if (type !== 1 && type !== 2) return null;
+      var vt = v.decodedTime - (++frames / v.frameRate);
+      if (vt < rel - 1.5) return null;
+      if (type === 1 && vt < rel - 0.04)
+        return { vi:i*8, ai:ap*8, vt:vt, at:a.decodedTime-n*dt };
+    }
+    return null;
+  }
+
   function seekInsideBuffer(target) {
-    if (!bufferCoversSeek(target)) {
+    var back = rewindPoint(target);
+    if (!back && !bufferCoversSeek(target)) {
       debugPlayback('buffer-seek-skip', {
         target: target,
         pos: currentPos(),
@@ -9082,9 +9290,16 @@
     var targetRel = target - startAt;
     var decoded = (isFinite(player.audio.decodedTime) ? player.audio.decodedTime : player.audio.currentTime);
     var wasPaused = !!paused;
-    var intra = bufferedIntra(player.video, targetRel);
+    var intra = back ? null : bufferedIntra(player.video, targetRel);
     if (!intra && (targetRel - player.video.currentTime) * (fps || 24) > 360) return false;
     var harvested = harvestScheduledAudio(out, !wasPaused);
+    if (back) {
+      player.video.bits.index = back.vi;
+      player.video.decodedTime = back.vt;
+      player.audio.bits.index = back.ai;
+      decoded = player.audio.decodedTime = audioMediaCursor = back.at;
+      harvested = [];
+    }
     var kept = trimChunks(harvested, targetRel);
     if (targetRel > decoded - 0.02) {
       bufferedAudioSkip(player.audio, targetRel);
@@ -9198,7 +9413,7 @@
       setStatus(t > 1 ? '지정한 위치로 이동 중...' : '불러오는 중');
       markManualPlaybackRestart(false);
       playUrl(playing, t, o);
-    }, bufferCoversSeek(sec) ? 16 : 120);
+    }, (bufferCoversSeek(sec) || (currentPos() > sec && currentPos()-sec <= 12)) ? 16 : 120);
   }
 
   function skipSeconds(delta) {
@@ -9234,6 +9449,7 @@
       return;
     }
     seekPick = pct * duration;
+    preview83(seekPick);
     if ($('seekPlay')) $('seekPlay').style.width = (pct * 100) + '%';
     if ($('seekKnob')) $('seekKnob').style.left = (pct * 100) + '%';
     showSeekBuf(seekPick, 0);
@@ -9242,6 +9458,7 @@
   }
 
   function finishSeek() {
+    preview83(null);
     if (duration > 0) {
       seekTo(seekPick);
       return;
@@ -9337,7 +9554,7 @@
         var when = src._ctxAt;
         var rate = buf ? buf.sampleRate : 0;
         if (buf && rate > 0 && isFinite(src._mediaAt) && when != null && isFinite(when)) {
-          var skip = now - when;
+          var skip = (now - when) * (src._tvRate || 1);
           var from = skip > 0 ? Math.floor(skip * rate) : 0;
           if (from < 0) from = 0;
           if (from < buf.length) {
@@ -10059,7 +10276,7 @@
         var top = stack.length ? stack[stack.length - 1] : null;
         var leavingMembers = (membersShownId && curId && membersShownId === curId) || qsVal('m') === '1';
         var leavingCh = leavingMembers ? ((watchChannel && watchChannel.channel_id) || qsVal('ch') || '') : '';
-        if (!top || top.id !== curId || (!curId && top.url !== curUrl)) stack.push({ id: curId, url: curUrl, from: leavingFrom, sub: leavingSub, members: leavingMembers ? 1 : 0, ch: leavingCh });
+        if (!top || top.id !== curId || (!curId && top.url !== curUrl)) stack.push({ id: curId, url: curUrl, suggestY:currentFeed === 'suggest' ? listScrollY() : 0, from: leavingFrom, sub: leavingSub, members: leavingMembers ? 1 : 0, ch: leavingCh });
         writeWatchBack(stack);
       }
     } else {
@@ -10102,7 +10319,7 @@
       // Start only on an explicit selection. The watch page shares the same in-flight lookup.
       if (window.fetch && !opts.members && /^[A-Za-z0-9_-]{11}$/.test(id || '') && !opts.auto) {
         try {
-          var infoUrl = tv.url('/api/media/info?url=' + encodeURIComponent('https://www.youtube.com/watch?v=' + id) + '&quality=360');
+          var infoUrl = tv.url('/api/media/info?url=' + encodeURIComponent('https://www.youtube.com/watch?v=' + id) + '&quality=' + saved83());
           window.fetch(infoUrl,{credentials:'same-origin',keepalive:true}).catch(function () {});
         } catch (_) {}
       }
@@ -10246,6 +10463,14 @@
       catch (eBack) { location.replace(previousUrl); return; }
       if (backKeep) markPlayingCards((prev && prev.id) || '');
       openWatchAt((prev && prev.id) || '', (prev && prev.url) || '', backKeep, backSub);
+      if (prev.suggestY > 0 && prev.id && !fsOn) {
+        var owner83 = playReq, until83 = Date.now()+4000;
+        setTimeout(function restore83(){
+          if (owner83 !== playReq || fsOn || qsVal('v') !== prev.id || currentFeed !== 'suggest' || listScrollY()>2) return;
+          if (list && list.querySelector('.yt-card')) restoreListScroll(prev.suggestY);
+          else if (Date.now()<until83) setTimeout(restore83,150);
+        },380);
+      }
       return;
     }
     stop(stayFs);
@@ -10411,35 +10636,14 @@
     if (e && e.preventDefault) e.preventDefault();
     goYtHome();
   };
+  // Manual recovery gets a new document. Never navigate from a socket callback.
   function retryStageLoad() {
-    var urlId = qsVal('v') || '';
-    var urlOnly = qsVal('url') || '';
-    var src = '';
-    if (urlId) src = 'https://www.youtube.com/watch?v=' + urlId;
-    else if (urlOnly) src = urlOnly;
-    else if (attemptedPlaySrc) src = attemptedPlaySrc;
-    else if (playing) src = playing;
-    else if (watchItem && watchItem.id) src = 'https://www.youtube.com/watch?v=' + watchItem.id;
-    else if (watchItem && watchItem.url) src = watchItem.url;
-    if (!src) {
-      reloadWatch();
-      return;
+    if (!qsVal('v') && !qsVal('url') && attemptedPlaySrc) {
+      var id = videoIdFromSrc(attemptedPlaySrc);
+      rememberWatch(id, attemptedPlaySrc);
     }
-    var selectedId = videoIdFromSrc(src);
-    var at = 0;
-    if (attemptedPlaySrc && videoIdFromSrc(attemptedPlaySrc) === selectedId && attemptedPlayAt > 0) at = attemptedPlayAt;
-    else if (startAt > 0 && (!playing || videoIdFromSrc(playing) === selectedId)) at = startAt;
-    var preview = readWatchPreview(selectedId);
-    var title = (preview && preview.title) || '';
-    if (!title && watchItem && watchItem.id === selectedId) title = watchItem.title || '';
-    if ($('npTitle') && ($('npTitle').textContent === '영상을 재생할 수 없습니다' || $('npTitle').textContent === '재생할 수 없음')) {
-      $('npTitle').textContent = title || '불러오는 중...';
-    }
-    if ($('watchH') && ($('watchH').textContent === '영상을 재생할 수 없습니다' || $('watchH').textContent === '재생할 수 없음')) {
-      $('watchH').textContent = title || '불러오는 중...';
-    }
-    unlockPlaybackAudio();
-    playUrl(src, at, (duration > 0 && durationSource === src) ? { skipInfo: true } : null);
+    try { sessionStorage.removeItem('tv_watch_at'); } catch (e) {}
+    location.reload();
   }
 
   function reloadWatch() {
@@ -10980,7 +11184,20 @@
       var dy = y - g.y0;
       var adx = dx < 0 ? -dx : dx;
       var ady = dy < 0 ? -dy : dy;
+      if (g.mode === 'scrub' || (g.onStage && !g.mode && adx >= 14 && adx > 1.5*ady &&
+          !isLive && playing && durationSource === playing && duration > 0 && stageFrameReady && !ended)) {
+        var rect = layer.getBoundingClientRect();
+        var start = (g.x0 - rect.left) / (rect.width || 1);
+        if (g.mode === 'scrub' || (start > 0.16 && start < 0.84)) {
+          if (!g.mode) { g.mode='scrub'; g.base=currentPos(); g.seq=playReq; clearPendingTap(); }
+          if (g.seq !== playReq) { seeking=false; preview83(null); return; }
+          seeking=true;
+          previewSeek(Math.max(0,Math.min(1,(g.base + dx/(rect.width||1)*Math.min(120,duration))/duration)));
+          return;
+        }
+      }
       if (g.mode !== 'h') {
+        if (g.onStage && adx < 14 && ady < 14) return;
         if (adx < 10 && ady < 10) return;
         if (ady >= adx || !feedHost || !playerBoxOn() || layerBlockedTarget(g.target)) {
           g.mode = 'v';
@@ -10993,6 +11210,11 @@
       moveFeedDrag(g);
     }
     function finishGesture(g) {
+      if (g && g.mode === 'scrub') {
+        if (g.seq === playReq) finishSeek();
+        else { seeking=false; preview83(null); }
+        return;
+      }
       if (!g) return;
       if (g.mode === 'h') {
         endFeedDrag(g);
@@ -11014,9 +11236,13 @@
     }
     layer.addEventListener('touchstart', function (e) {
       lastTouchAt = Date.now();
-      if (!e.touches || e.touches.length !== 1) { gesture = null; return; }
+      if (!e.touches || e.touches.length !== 1) {
+        if (gesture && gesture.mode === 'scrub') { seeking=false; preview83(null); }
+        gesture = null; return;
+      }
       var p = pointOf(e);
       gesture = newGesture(p.x, p.y, e.target);
+      gesture.onStage = true;
     }, { passive: true });
     function endTouch(e) {
       lastTouchAt = Date.now();
@@ -11032,13 +11258,14 @@
       if (!e.touches || e.touches.length !== 1) return;
       var p = pointOf(e);
       trackMove(gesture, p.x, p.y);
-      if (gesture.mode === 'h' && e.cancelable && e.preventDefault) e.preventDefault();
+      if ((gesture.mode === 'h' || gesture.mode === 'scrub') && e.cancelable && e.preventDefault) e.preventDefault();
     }, { passive: false });
     layer.addEventListener('touchend', function (e) { endTouch(e); }, false);
     layer.addEventListener('touchcancel', function () {
       lastTouchAt = Date.now();
       var g = gesture;
       gesture = null;
+      if (g && g.mode === 'scrub') { seeking=false; preview83(null); }
       if (g && g.mode === 'h') endFeedDrag(g);
       else clearPendingTap();
     }, false);
@@ -11046,6 +11273,7 @@
       if (Date.now() - lastTouchAt < 700) return;
       if (e.button != null && e.button !== 0) return;
       mouseGesture = newGesture(e.clientX, e.clientY, e.target);
+      mouseGesture.onStage = true;
     };
     document.addEventListener('mousemove', function (e) {
       if (mouseGesture) trackMove(mouseGesture, e.clientX, e.clientY);
@@ -11253,6 +11481,7 @@
       finishSeek();
     };
     wrap.onmouseleave = function () {
+      preview83(null);
       if (seekTouch || !seeking) return;
       seeking = false;
     };
@@ -11293,7 +11522,7 @@
       };
     }
   }
-  var qualityPrep = null, qualityNoticeTimer = null;
+  var qualityPrep = null, qualityNoticeTimer = null, qualityMemo83 = {};
   function qualityNotice(text, dismiss) {
     var notice = $('qualityNotice');
     if (!notice) return;
@@ -11319,14 +11548,14 @@
     if (qualityPrep && qualityPrep.target === target) return;
     cancelQualityPrep();
     if (target === quality) { paintQualityButtons(); return; }
-    var src = playing;
+    var src = playing, selected83 = Date.now();
     function commit(info) {
       var at = src ? currentPos() : 0;
       quality = target;
       paintQualityButtons();
       if (!src) return;
       markManualPlaybackRestart(true);
-      playUrl(src, at, { keepPaused: paused, keepList: true, skipInfo: !!info });
+      playUrl(src, at, { keepPaused: paused, keepList: true, selected83:selected83, skipInfo: !!info });
       if (info && info.width > 0 && info.height > 0) {
         videoAr = info.aspect > 0.1 ? info.aspect : info.width / info.height;
         stage.width = info.width;
@@ -11356,7 +11585,14 @@
         qualityNotice(target + 'p ' + why + ' · ' + quality + 'p 유지', true);
         return;
       }
+      qualityMemo83[target] = {src:src, until:Date.now()+15000, info:{ok:true,width:info.width,height:info.height,aspect:info.aspect}};
       commit(info);
+    }
+    var prior = qualityMemo83[target];
+    if (prior && prior.src === src && prior.until > Date.now()) {
+      cancelQualityPrep();
+      commit(prior.info);
+      return;
     }
     job.timer = setTimeout(function () { finish(0); }, 25000);
     job.x = tv.get('/api/media/info?url=' + encodeURIComponent(src) + '&quality=' + target, finish, true);
@@ -11368,6 +11604,7 @@
     }
   }
   bindManualQuality();
+  paintQualityButtons();
   bindToggleBtns('.fbtn', 'fbtn', function (el) {
     fps = parseInt(el.getAttribute('data-fps'), 10) === 30 ? 30 : 24;
   });
@@ -11379,6 +11616,7 @@
   });
   bindToggleBtns('.bbtn', 'bbtn', function (el) {
     var n = parseInt(el.getAttribute('data-buf'), 10);
+    manualBuffer83 = true;
     bufTarget = (n === 10 || n === 20 || n === 30 || n === 60) ? n : 60;
     applyStreamHold();
   }, false);

@@ -31,14 +31,23 @@ html.tv-opening:not(.need-pin) #watchTransition,html.watch-doc.auth-wait:not(.ne
 #qualityNotice { position:static; font-size:14px; color:#ddd; padding:5px 0; text-align:center }
 #qualityNotice[hidden] { display:none }
 </style>
-</head>
+<style>
+#thumb83{position:absolute;bottom:12px;left:50%;transform:translateX(-50%);pointer-events:none;background:#111e;color:white;border-radius:8px;padding:5px 8px;text-align:center;z-index:20}
+#thumb83 img{width:128px;vertical-align:middle}
+#thumbTime83{display:block;font:600 15px monospace}
+#diag83{font-size:14px;padding:6px 14px;color:#aaa}
+#diag83 summary{cursor:pointer}
+#metrics83{white-space:pre-wrap;line-height:1.6}
+#speed83{min-width:54px;font-variant-numeric:tabular-nums}
+</style></head>
 <body class="watch-loading">
 <div id="watchTransition" role="status" aria-label="영상 불러오는 중"><div></div></div>
 <div id="loadingCurtain" class="loading-curtain" aria-hidden="true"></div>
 <div class="wrap" id="page">
   <div id="playerBox" class="player-box on">
     <div class="stage-wrap" style="background:#000">
-      <canvas id="stage" style="background:#000"></canvas>
+      <div id="thumb83" hidden><img id="thumbImg83" alt="" hidden><span id="thumbTime83"></span></div>
+      <canvas id="stage"  style="background:#000"></canvas>
       <div class="stage-loading-bg on" id="stageLoadingBg" aria-hidden="true"></div>
       <img class="stage-frame" id="stageFrame" alt="">
       <div class="tap-layer" id="tapLayer"></div>
@@ -109,6 +118,7 @@ html.tv-opening:not(.need-pin) #watchTransition,html.watch-doc.auth-wait:not(.ne
       </div>
       <div class="bar-main bar-opts">
         <div class="bar-group">
+          <button type="button" id="speed83" class="ctrl" aria-label="재생 속도 변경">1×</button>
           <span class="bar-lab">화질</span>
           <span class="bar-seg">
             <button class="ctrl qbtn on" data-q="360" type="button">360</button>
@@ -141,7 +151,8 @@ html.tv-opening:not(.need-pin) #watchTransition,html.watch-doc.auth-wait:not(.ne
       </div>
     </div>
   </div>
-  <div id="qualityNotice" role="status" aria-live="polite" hidden></div>
+  <details id="diag83"><summary>재생 통계</summary><p>이 브라우저 · 7일마다 초기화 · 재생 시작 및 재시작 기준</p><div id="metrics83"></div><button type="button" id="reset83" class="ctrl">통계 지우기</button></details>
+  <div id="qualityNotice"  role="status" aria-live="polite" hidden></div>
   <audio id="na" autoplay playsinline></audio>
   <div class="stat" id="st" role="status" aria-live="polite">영상을 불러오는 중...</div>
   <h1 class="watch-title" id="watchH">재생</h1>
@@ -281,6 +292,6 @@ html.tv-opening:not(.need-pin) #watchTransition,html.watch-doc.auth-wait:not(.ne
 <script src="../config.js?v=133"></script>
 <script src="../js/common.js?v=141"></script>
 <script src="../js/jsmpeg.min.js?v=133"></script>
-  <script src="../js/player.js?v=404"></script>
+  <script src="../js/player.js?v=406"></script>
 </body>
 </html>
