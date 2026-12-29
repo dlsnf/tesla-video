@@ -22,6 +22,7 @@ html.tv-opening:not(.need-pin) #watchTransition,html.watch-doc.auth-wait:not(.ne
 @keyframes watchSpin{to{transform:rotate(360deg)}}
 @media(prefers-reduced-motion:reduce){#watchTransition div:before{animation:none;content:"불러오는 중…";width:auto;height:auto;border:0}}
 </style>
+<style>#searchHist .search-hist-head{padding:8px;display:flex;align-items:center;gap:5px}#searchHistTitle{order:-1;flex:1;white-space:nowrap;font-size:13px}#searchHist .search-hist-head button{position:static;padding:0 8px}#searchHistList{max-height:50vh;overflow-y:auto;overscroll-behavior:contain}</style>
 </head>
 <body>
 <div id="watchTransition" role="status" aria-label="영상 불러오는 중"><div></div></div>
@@ -109,6 +110,6 @@ html.tv-opening:not(.need-pin) #watchTransition,html.watch-doc.auth-wait:not(.ne
 
 <script src="../config.js?v=133"></script>
 <script src="../js/common.js?v=141"></script>
-<script src="../js/player.js?v=411"></script>
+<script src="../js/player.js?v=414"></script>
 </body>
 </html>

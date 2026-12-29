@@ -763,7 +763,68 @@
     return n.toLocaleString('ko-KR');
   }
 
-  function commentHtml(item) {
+  function like89(item) {
+    var count = item.likes == null ? '' : escapeHtml(commentLikes(item.likes));
+    return '<span class="comment-like-count" aria-label="좋아요 ' + count + '"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10h4v11H3zM7 10l5-8c2 0 3 1 2 5l-.5 2H20c1.4 0 2.2 1.1 1.8 2.6l-2.2 7.6c-.3 1-1 1.8-2.3 1.8H7z" style="fill:none;stroke:currentColor;stroke-width:1.8;stroke-linejoin:round"/></svg>' + count + '</span>';
+  }
+
+  function replies89(item) {
+    if (!item.replyCursor && !item.replyCount) return '';
+    var label='답글' + (item.replyCount ? ' ' + commentLikes(item.replyCount) + '개' : '');
+    if (!item.replyCursor) return '<span class="reply-unavailable">' + label + '</span>';
+    var r=item.thread89;
+    var open=!!(r && r.open);
+    var html='<button type="button" class="comment-reply" data-reply89="toggle" aria-expanded="'+open+'">'+label+(open?' 접기':' 보기')+'</button>';
+    if (!open) return html;
+    html+='<div class="thread89" aria-busy="'+!!r.busy+'">';
+    for (var i=0;i<r.items.length;i++) html+=commentHtml(r.items[i],true);
+    if (r.busy) html+='<div role="status">답글 불러오는 중…</div>';
+    else if (r.failed || r.next) html+='<button type="button" data-reply89="more">'+(r.failed?'답글 다시 시도':'답글 더보기')+'</button>';
+    else if (!r.items.length) html+='<div role="status">표시할 답글이 없습니다</div>';
+    return html+'</div>';
+  }
+
+  function replyClick89(e) {
+    var button=e.target, action=button && button.getAttribute && button.getAttribute('data-reply89');
+    if (!action || !commentsOpened) return;
+    var list=$('commentsList'), node=button;
+    while (node && node.parentNode!==list) node=node.parentNode;
+    var page=commentsCache[commentOrder()];
+    if (!node || !page || !page.visible) return;
+    var item=page.visible[Array.prototype.indexOf.call(list.children,node)];
+    if (!item || !item.replyCursor) return;
+    var r=item.thread89 || (item.thread89={items:[],next:item.replyCursor,seen:Object.create(null)});
+    function paint() {
+      var current=commentsCache[commentOrder()];
+      if (!current || !current.visible) return;
+      var index=current.visible.indexOf(item);
+      if (index<0 || !list.children[index]) return;
+      var box=list.children[index].querySelector('.reply-slot89');
+      if (box) box.innerHTML=replies89(item);
+    }
+    if (action==='toggle') r.open=!r.open;
+    if (!r.open || r.busy || !r.next || (action==='toggle' && r.items.length)) { paint(); return; }
+    r.busy=true;
+    r.failed=false;
+    paint();
+    var video=commentsId, cursor=r.next;
+    tv.get('/api/youtube/comments?id='+encodeURIComponent(video)+'&parent='+encodeURIComponent(item.id)+'&reply='+encodeURIComponent(cursor),function(code,data){
+      if (video!==commentsId || item.thread89!==r) return;
+      r.busy=false;
+      r.failed=code!==200 || !data || !data.ok || !Array.isArray(data.items);
+      if (!r.failed) {
+        data.items.slice(0,10).forEach(function(row){
+          if (!row || !row.id || !row.text || r.seen[row.id]) return;
+          r.seen[row.id]=true;
+          r.items.push(row);
+        });
+        r.next=data.more && data.next!==cursor ? data.next : '';
+      }
+      paint();
+    });
+  }
+
+  function commentHtml(item, nested) {
     var meta = '';
     var when = commentTime(item.time, item.timeText);
     if (when) meta = when;
@@ -775,7 +836,7 @@
     return '<article class="comment-item"><div class="comment-avatar">' + avatar + '</div><div class="comment-body">'
       + '<div class="comment-author">' + escapeHtml(author) + '<span class="comment-meta">' + escapeHtml(meta) + '</span></div>'
       + '<div class="comment-text">' + escapeHtml(item.text || '') + '</div>'
-      + '<div class="comment-actions"><span class="comment-like-count">' + (item.likes == null ? '' : '좋아요 ' + escapeHtml(commentLikes(item.likes))) + '</span></div>'
+      + '<div class="comment-actions">' + like89(item) + (nested===true?'':'<div class="reply-slot89">'+replies89(item)+'</div>') + '</div>' 
       + '</div></article>';
   }
 
@@ -809,16 +870,17 @@
   function updatePreview86(busy,failed) {
     var el = $('commentsPreviewText');
     if (!el) return;
-    var best = null, likes = -1;
-    ['top','new'].forEach(function(kind) {
-      var page = commentsCache[kind];
-      if (!page) return;
-      page.items.forEach(function(row) {
+    // The cache belongs to one video. Keep its pick through sort and paging.
+    var page = commentsCache.top || commentsCache.new;
+    if (!commentsCache.preview91 && page && page.items.length) {
+      var ranked = page.items.map(function(row,index) {
         var n = row.likes == null || row.likes === '' ? -1 : Number(row.likes);
-        if (!isFinite(n) || n < 0) n = -1;
-        if (!best || n > likes) { best = row; likes = n; }
+        return {row:row, likes:isFinite(n) && n>=0 ? n : -1, index:index};
       });
-    });
+      ranked.sort(function(a,b){ return b.likes-a.likes || a.index-b.index; });
+      commentsCache.preview91 = ranked[Math.floor(Math.random()*Math.min(10,ranked.length))];
+    }
+    var pick=commentsCache.preview91, best=pick && pick.row, likes=pick && pick.likes;
     el.setAttribute('aria-busy',String(!best && busy));
     el.textContent = !commentsId ? '' : best ?
       (best.author || '사용자') + (likes >= 0 ? ' · 좋아요 ' + commentLikes(likes) : '') + ' · ' + best.text :
@@ -865,10 +927,29 @@
     setCommentsState(text,busy);
     var action = $('commentsAction');
     if (action) {
-      action.hidden = busy || !(retry || commentsMore);
-      action.textContent = retry ? '다시 시도' : '댓글 더 보기';
+      action.hidden = busy || !retry;
     }
     if ($('commentsList')) $('commentsList').setAttribute('aria-busy',String(!!busy));
+  }
+
+  function autoComments90() {
+    var list=$('commentsList');
+    if (!commentsOpened || !commentsMore || commentsLoading || !list || !list.clientHeight) return;
+    var page=commentsCache[commentOrder()];
+    if (!page) return;
+    var y=list.scrollTop;
+    var same=Math.abs(y-page.scroll90)<1;
+    var up=y<page.scroll90;
+    page.scroll90=y;
+    var short=list.scrollHeight<=list.clientHeight+1;
+    if (!short && same) return;
+    if (short || (!up && y+list.clientHeight>=list.scrollHeight-120) ||
+        (up && commentsSort.indexOf('-asc')>0 && y<=120)) loadComments();
+  }
+
+  function fillComments90() {
+    var list=$('commentsList');
+    if (commentsOpened && commentsMore && list && list.clientHeight && list.scrollHeight<=list.clientHeight+1) autoComments90();
   }
 
   function paintComments(reset) {
@@ -902,10 +983,12 @@
     page.visible = items;
     list.scrollTop = !reset && asc ? Math.max(0,y+list.scrollHeight-oldHeight) : y;
     if (anchor && list.children[items.indexOf(anchor)]) list.scrollTop=list.children[items.indexOf(anchor)].offsetTop-delta;
+    page.scroll90=list.scrollTop;
     commentsOffset = page.offset;
     commentsMore = page.more;
     commentStatus(items.length ? items.length + '개' + (asc ? ' · 불러온 댓글 기준' : '') : '표시할 댓글이 없습니다',false,false);
     if ($('commentsState')) $('commentsState').setAttribute('data-load-ms',String(page.ms));
+    fillComments90();
   }
 
   function loadComments() {
@@ -953,6 +1036,7 @@
     if ($('commentsPreview')) $('commentsPreview').setAttribute('aria-expanded','true');
     var cached = commentsCache[commentOrder()];
     if (cached && cached.painted == null) paintComments(true);
+    else if (cached) fillComments90();
     if (!cached) {
       if (commentsLoading) renderCommentsLoading();
       else loadComments();
@@ -976,6 +1060,10 @@
     commentsSort = sort;
     updateCommentSortButtons();
     if (previous !== commentOrder()) {
+      var previousPage=commentsCache[previous];
+      if (previousPage) previousPage.items.forEach(function(x){
+        if (x.thread89 && x.thread89.busy) x.thread89=null;
+      });
       invalidateCommentReads();
       commentsLoading = commentsMore = false;
     }
@@ -2042,6 +2130,7 @@
   function resetPager(mode, extra) {
     extra = extra || {};
     pager.mode = mode || '';
+    pager.watchCard89=false;
     pager.q = extra.q || '';
     pager.id = extra.id || '';
     pager.name = extra.name || '';
@@ -2296,6 +2385,7 @@
           restoreListScroll(y);
         } else {
           lastItems = lastItems.concat(add);
+          if (mode==='ytchannel') libRaw=lastItems.slice();
           appendCards(add);
         }
       }
@@ -2387,6 +2477,7 @@
       return;
     }
     var html = chHtml;
+    if (chHtml && pager.watchCard89 && (!items || !items.length)) html += '<div class="notice">' + escapeHtml(emptyText || '결과 없음') + '</div>';
     for (var i = 0; i < (items || []).length; i++) html += cardHtml(items[i]);
     list.innerHTML = html || '<div class="notice">' + (emptyText || '결과 없음') + '</div>';
     rememberAvatars(items);
@@ -2404,7 +2495,7 @@
     for (var i = 0; i < chips.length; i++) chips[i].className = 'chip';
   }
 
-  function setChip(feed) {
+  function setChip(feed, noFocus89) {
     currentFeed = feed;
     var box = $('chips');
     var chips = box ? box.querySelectorAll('.chip') : [];
@@ -2413,7 +2504,7 @@
     }
     var bar = $('watchTabSearch');
     if (bar) bar.style.display = stage ? 'block' : 'none';
-    if (stage && feed === 'search' && $('qWatchTab')) {
+    if (stage && !noFocus89 && feed === 'search' && $('qWatchTab')) {
       if (lastQuery && !$('qWatchTab').value) $('qWatchTab').value = lastQuery;
       try { $('qWatchTab').focus(); } catch (e) {}
     }
@@ -2650,7 +2741,73 @@
     });
   }
 
+  var suggest91 = null;
+  function cancelSuggest91() {
+    var old = suggest91;
+    suggest91 = null;
+    if (!old) return;
+    clearTimeout(old.timer);
+    if (old.xhr && old.xhr.readyState !== 4) old.xhr.abort();
+  }
+
+  function drawSuggest91(s, items, waiting) {
+    if (suggest91 !== s || s.input !== searchHistInput || s.input.value.trim() !== s.q) return;
+    var rows = [], seen = Object.create(null), key = s.q.toLowerCase();
+    function add(v, local) {
+      if (typeof v !== 'string' || rows.length >= 10) return;
+      v = v.trim().replace(/\s+/g, ' ');
+      var k = v.toLowerCase();
+      if (!k || seen[k] || (local && k.indexOf(key) < 0) || looksLikeUrl(v)) return;
+      seen[k] = true;
+      rows.push(v);
+    }
+    items.forEach(function (v) { add(v, false); });
+    if (searchHistoryOn) recentSearches.forEach(function (v) { add(v, true); });
+    [lastChannels, lastItems, lastSearchItems].forEach(function (list) {
+      for (var i = 0; list && i < list.length && rows.length < 10; i++) {
+        var it = list[i] || {};
+        add(it.name || it.channel, true);
+        add(it.title, true);
+      }
+    });
+    s.rows = rows;
+    s.index = -1;
+    var box = $('searchHistList');
+    box.innerHTML = rows.map(function (v) {
+      return '<div class="search-hist-row" data-search-q="' + escapeHtml(v) + '"><span class="search-hist-q" style="max-width:100%">' + escapeHtml(v) + '</span></div>';
+    }).join('') || '<div class="search-hist-empty">' + (waiting ? '불러오는 중…' : '추천 검색어가 없습니다') + '</div>';
+    box.scrollTop = 0;
+  }
+
+  function startSuggest91(input) {
+    var q = input.value.trim();
+    if (suggest91 && suggest91.input === input && suggest91.q === q) return;
+    cancelSuggest91();
+    if (!q) { paintSearchHist(); return; }
+    if (q.length > 100 || /@|:\/\/|youtube\.com|youtu\.be|twitch\.tv/i.test(q)) { hideSearchHist(); return; }
+    var s = suggest91 = { input: input, q: q };
+    $('searchHistTitle').textContent = '예상 검색어';
+    $('searchHistToggle').style.display = 'none';
+    drawSuggest91(s, [], true);
+    s.timer = setTimeout(function () {
+      if (suggest91 !== s || input.value.trim() !== q) return;
+      var xhr = s.xhr = new XMLHttpRequest();
+      xhr.open('POST', tv.url('/api/youtube/autocomplete'), true);
+      xhr.timeout = 2400;
+      xhr.setRequestHeader('Content-Type', 'application/json');
+      xhr.onloadend = function () {
+        var items;
+        try { if (xhr.status === 200) items = JSON.parse(xhr.responseText).items; } catch (ignore) {}
+        if (s.index < 0) drawSuggest91(s, Array.isArray(items) ? items : [], false);
+      };
+      xhr.send(JSON.stringify({q:q}));
+    }, 150);
+  }
+
   function paintSearchHist() {
+    if (suggest91) return;
+    if ($('searchHistTitle')) $('searchHistTitle').textContent = '최근 검색 기록';
+    if ($('searchHistToggle')) $('searchHistToggle').style.display = '';
     var panel = $('searchHist');
     if (!panel) return;
     var btn = $('searchHistToggle');
@@ -2699,7 +2856,7 @@
     panel = document.createElement('div');
     panel.id = 'searchHist';
     panel.className = 'search-hist';
-    panel.innerHTML = '<div class="search-hist-head"><button type="button" class="search-hist-close" id="searchHistClose">닫기</button><button type="button" class="search-hist-toggle" id="searchHistToggle">켜짐</button><span>최근 검색 기록</span></div><div class="search-hist-list" id="searchHistList"></div>';
+    panel.innerHTML = '<div class="search-hist-head"><button type="button" class="search-hist-close" id="searchHistClose">닫기</button><button type="button" class="search-hist-toggle" id="searchHistToggle">켜짐</button><span id="searchHistTitle">최근 검색 기록</span></div><div class="search-hist-list" id="searchHistList"></div>';
     document.body.appendChild(panel);
     var searchHistActAt = 0;
     function histNode(node, attr) {
@@ -2748,6 +2905,7 @@
       }
       var q = row.getAttribute('data-search-q');
       var input = searchHistInput;
+      searchHistHoldUntil = 0;
       hideSearchHist();
       if (input) {
         input.value = q;
@@ -2760,8 +2918,12 @@
       if (e && e.preventDefault) e.preventDefault();
       holdSearchHist(800);
     };
-    panel.addEventListener('touchstart', function () { holdSearchHist(800); }, false);
-    panel.addEventListener('touchend', runHistAction, false);
+    var moved91 = false;
+    panel.addEventListener('touchstart', function () { moved91 = false; holdSearchHist(800); }, false);
+    panel.addEventListener('touchmove', function () { moved91 = true; }, false);
+    panel.addEventListener('touchend', function (e) {
+      if (!moved91) runHistAction(e);
+    }, false);
     panel.addEventListener('mouseup', function (e) {
       if (e && e.button) return;
       runHistAction(e);
@@ -2778,6 +2940,7 @@
   }
 
   function hideSearchHist() {
+    cancelSuggest91();
     if (searchHistHideTimer) {
       clearTimeout(searchHistHideTimer);
       searchHistHideTimer = 0;
@@ -2825,8 +2988,8 @@
     if (searchHistLock || !input) return;
     searchHistInput = input;
     var panel = ensureSearchHist();
-    paintSearchHist();
     panel.className = 'search-hist on';
+    startSuggest91(input);
     placeSearchHist();
     watchSearchHistResize();
   }
@@ -2842,6 +3005,25 @@
       }
       openHist();
     });
+    input.setAttribute('autocomplete', 'off');
+    input.addEventListener('input', openHist);
+    input.addEventListener('compositionend', function () {
+      if (searchHistInput === input && $('searchHist') && $('searchHist').className.indexOf(' on') >= 0) openHist();
+    });
+    input.addEventListener('keydown', function (e) {
+      var s = suggest91;
+      if (!s || s.input !== input || e.isComposing || input._composing) return;
+      if (e.key === 'Escape') { hideSearchHist(); return; }
+      if (!s.rows.length || (e.key !== 'ArrowDown' && e.key !== 'ArrowUp')) return;
+      e.preventDefault();
+      var box = $('searchHistList');
+      if (s.index >= 0) box.children[s.index].style.background = '';
+      var n = s.rows.length;
+      s.index = e.key === 'ArrowDown' ? (s.index+1)%n : (s.index < 1 ? n-1 : s.index-1);
+      var row = box.children[s.index];
+      row.style.background = 'rgba(128,128,128,.35)';
+      row.scrollIntoView({block:'nearest'});
+    });
     input.addEventListener('click', openHist);
     input.addEventListener('touchend', openHist);
     input.addEventListener('blur', function (e) {
@@ -2852,6 +3034,7 @@
         input._histReturning = true;
         setTimeout(function () {
           input._histReturning = false;
+          if (input !== searchHistInput || Date.now() >= searchHistHoldUntil) return;
           try { input.focus(); } catch (err) {}
           openHist();
         }, 0);
@@ -4543,6 +4726,8 @@
     var id = watchChannel && watchChannel.channel_id;
     if (watchDetailLoading) return;
     btn.disabled = false;
+    if ($('chAv')) $('chAv').disabled=!id;
+    if ($('chName')) $('chName').disabled=!id;
     var on = !!(id && subIds[id]);
     btn.className = 'sub-btn' + (on ? ' on' : '');
     btn.textContent = on ? '구독중' : '구독';
@@ -4655,7 +4840,35 @@
     toggleSubChannel(watchChannel);
   }
 
-  function openSearchChannel(id, name) {
+  function openWatchChannel89() {
+    if (!stage || watchDetailLoading || !watchChannel || !watchChannel.channel_id) return;
+    if (pager.watchCard89 && pager.id===watchChannel.channel_id && currentFeed==='search' && list.querySelector('.yt-card')) {
+      scrollChannel89(reqSeq,pager.id);
+      return;
+    }
+    cancelWatchSourceOpen();
+    prioritizeList88('');
+    resetLib();
+    openSearchChannel(watchChannel.channel_id,watchChannel.name,true);
+  }
+
+  function scrollChannel89(seq,id) {
+    var run=function(){
+      if (!stillReq(seq) || pager.mode!=='ytchannel' || pager.id!==id || !list) return;
+      var target=list.querySelector('.ch-hits') || list;
+      var smooth=window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto':'smooth';
+      if (feedScroll && feedLayerMode!=='flow') {
+        if (feedLayerMode==='park') setFeedOpen();
+        var y=feedScroll.scrollTop+target.getBoundingClientRect().top-feedScroll.getBoundingClientRect().top-12;
+        if (feedScroll.scrollTo) feedScroll.scrollTo({top:Math.max(0,y),behavior:smooth});
+        else feedScroll.scrollTop=Math.max(0,y);
+      } else target.scrollIntoView({block:'start',behavior:smooth});
+    };
+    if (window.requestAnimationFrame) window.requestAnimationFrame(run);
+    else setTimeout(run,0);
+  }
+
+  function openSearchChannel(id, name, fromWatch89) {
     if (!id) return;
     if (!searchBack && lastQuery && (currentFeed === 'search' || pager.mode === 'search')) {
       var baseItems = (lastSearchItems && lastSearchItems.length) ? lastSearchItems : (libRaw || []);
@@ -4668,31 +4881,46 @@
         scroll: listScrollY()
       };
     }
+    if (fromWatch89) {
+      setChip('search',true);
+      showWatchFilters();
+      showSubsRail(false);
+      if ($('qWatchTab')) $('qWatchTab').value=name || id;
+    }
     showSearchBack(!!searchBack);
     hideSearchHist();
     var seq = beginReq();
     var ch = channelById(id);
     if (name && (!ch.name || ch.name === ch.channel_id)) ch.name = name;
-    lastChannels = [];
+    var card=fromWatch89 ? [ch] : [];
+    lastChannels = card;
+    libRaw = [];
+    lastItems = [];
     setFeedSpin(false);
     if ($('relH')) $('relH').textContent = (ch && ch.name) ? (ch.name + ' 영상') : '채널 영상';
     setStatus(((ch && ch.name) || '채널') + ' 영상을 불러오는 중...');
     resetPager('ytchannel', { id: id, name: (ch && ch.name) || '' });
+    pager.watchCard89=!!fromWatch89;
     renderSkeleton();
+    if (fromWatch89) {
+      list.insertAdjacentHTML('afterbegin',renderChannelHits(card));
+      scrollChannel89(seq,id);
+    }
     showSearchBack(!!searchBack);
     fastList('/api/youtube/channel?id=' + encodeURIComponent(id) + '&name=' + encodeURIComponent((ch && ch.name) || '') + '&limit=' + VIDEO_PAGE, function (code, data) {
       if (!stillReq(seq) || pager.mode !== 'ytchannel' || pager.id !== id) return;
       if (!data || !data.ok) {
         setStatus((data && data.error) || '채널 영상을 불러오지 못했습니다');
         pager.more = false;
-        renderItems([], '이 채널의 영상을 가져오지 못했습니다', []);
+        renderItems([], '이 채널의 영상을 가져오지 못했습니다', card);
         return;
       }
       lastItems = data.items || [];
       pager.offset = lastItems.length;
       pager.more = data.more !== false && lastItems.length > 0;
       setStatus(((ch && ch.name) || '채널') + ' · ' + lastItems.length + '개');
-      renderItems(lastItems, '이 채널에 영상이 없습니다', []);
+      libRaw=lastItems.slice();
+      renderItems(lastItems, '이 채널에 영상이 없습니다', card);
     });
   }
 
@@ -6423,7 +6651,8 @@
     if ($('npTitle')) $('npTitle').textContent = '불러오는 중...';
     if ($('watchH')) $('watchH').textContent = '불러오는 중...';
     paintWatchMeta(null);
-    if ($('chName')) $('chName').textContent = '불러오는 중...';
+    if ($('chName')) { $('chName').disabled=true; $('chName').textContent = '불러오는 중...'; }
+    if ($('chAv')) $('chAv').disabled=true;
     if ($('chAv')) {
       $('chAv').innerHTML = '';
       $('chAv').setAttribute('data-chid', '');
@@ -10597,6 +10826,9 @@
       }
       if (e.preventDefault) e.preventDefault();
       var q = el.value;
+      if (suggest91 && suggest91.input === el && suggest91.index >= 0) {
+        q = el.value = suggest91.rows[suggest91.index];
+      }
       rememberSearchQuery(q);
       hideSearchHist();
       setTimeout(function () { run(q); }, 0);
@@ -10713,16 +10945,17 @@
   if ($('btnStop')) $('btnStop').onclick = function () { stop(false); setStatus('정지'); };
   if ($('btnPause')) $('btnPause').onclick = togglePause;
   if ($('commentsPreview')) $('commentsPreview').onclick = toggleComments;
+  if ($('commentsList')) $('commentsList').onclick = replyClick89;
+  if ($('chAv')) $('chAv').onclick = openWatchChannel89;
+  if ($('chName')) $('chName').onclick = openWatchChannel89;
   if ($('commentsAction')) $('commentsAction').onclick = loadComments;
   if ($('commentsClose')) $('commentsClose').onclick = closeComments;
   var commentSortButtons = document.querySelectorAll('[data-comment-sort]');
   for (var csi = 0; csi < commentSortButtons.length; csi++) {
     commentSortButtons[csi].onclick = function () { setCommentSort(this.getAttribute('data-comment-sort')); };
   }
-  if ($('commentsList')) $('commentsList').onscroll = function () {
-    if (!commentsOpened || !commentsMore || commentsLoading || commentsSort.indexOf('-asc') > 0) return;
-    if (this.scrollTop + this.clientHeight >= this.scrollHeight - 120) loadComments();
-  };
+  if ($('commentsList')) $('commentsList').onscroll = autoComments90;
+  window.addEventListener('resize',fillComments90,false);
   if ($('btnRepeat')) $('btnRepeat').onclick = function () {
     repeatEnabled = !repeatEnabled;
     updateRepeatButton();
@@ -11689,6 +11922,7 @@
     var chEl = e.target;
     while (chEl && chEl !== list && !(chEl.getAttribute && chEl.getAttribute('data-ch'))) chEl = chEl.parentNode;
     if (chEl && chEl !== list && chEl.getAttribute('data-ch')) {
+      if (pager.watchCard89 && pager.id===chEl.getAttribute('data-ch')) return;
       openSearchChannel(chEl.getAttribute('data-ch'));
       return;
     }
@@ -12198,6 +12432,10 @@
     }
     if (currentFeed === 'history') {
       loadHistory();
+      return;
+    }
+    if (pager.mode==='ytchannel' && pager.watchCard89) {
+      openSearchChannel(pager.id,pager.name,true);
       return;
     }
     if (currentFeed === 'search') {

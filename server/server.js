@@ -757,6 +757,37 @@ app.get('/api/youtube/home', async function (req, res) {
   }
 });
 
+// Input stays out of access log URLs. Share only concurrent identical lookups.
+const pendingSuggestions91 = new Map();
+async function complete91(q) {
+  const params = new URLSearchParams({client:'firefox', ds:'yt', hl:'ko', gl:'KR', ie:'utf-8', oe:'utf-8', q});
+  const response = await fetch('https://suggestqueries.google.com/complete/search?' + params,
+    {signal:AbortSignal.timeout(1600), redirect:'error'});
+  if (!response.ok) return [];
+  const data = await response.json();
+  if (!Array.isArray(data) || !Array.isArray(data[1])) return [];
+  const seen = new Set(), items = [];
+  for (const raw of data[1]) {
+    if (typeof raw !== 'string') continue;
+    const value = raw.trim().replace(/\s+/g,' ');
+    if (!value || value.length > 100 || seen.has(value.toLowerCase())) continue;
+    seen.add(value.toLowerCase());
+    items.push(value);
+    if (items.length === 10) break;
+  }
+  return items;
+}
+app.post('/api/youtube/autocomplete', async function (req,res) {
+  res.set('Cache-Control','no-store');
+  const q = req.body && typeof req.body.q === 'string' ? req.body.q.trim() : '';
+  if (!q || q.length > 100 || /@|:\/\/|youtube\.com|youtu\.be|[\x00-\x1f]/i.test(q)) return res.json({items:[]});
+  if (!pendingSuggestions91.has(q)) {
+    if (pendingSuggestions91.size >= 6) return res.json({items:[]});
+    pendingSuggestions91.set(q, complete91(q).catch(() => []).finally(() => pendingSuggestions91.delete(q)));
+  }
+  res.json({items:await pendingSuggestions91.get(q)});
+});
+
 app.get('/api/youtube/search', async function (req, res) {
   try {
     const q = req.query.q || '';
@@ -871,6 +902,10 @@ app.get('/api/youtube/comments', async function (req, res) {
     const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 1, 1), 20);
     const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
     const sort = /^(?:top|new)(?:-asc)?$/.test(req.query.sort || '') ? req.query.sort : 'top';
+    if (req.query.reply != null) {
+      const page=await media.youtubeReplies(id,String(req.query.parent || ''),String(req.query.reply));
+      return res.json({ok:true,...page});
+    }
     const data = await media.youtubeComments(id, limit, offset, sort);
     res.json({ ok: true, items: data.items, more: data.more, total: data.total || 0 });
   } catch (e) {

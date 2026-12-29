@@ -46,7 +46,23 @@ html.tv-opening:not(.need-pin) #watchTransition,html.watch-doc.auth-wait:not(.ne
 #commentsAction{margin:0 auto 12px;display:block}
 #commentsAction[hidden]{display:none}
 .comment-author{overflow-wrap:anywhere}
-</style></head>
+#commentsPanel .comments-head{padding:12px 14px;gap:8px}
+#commentsList{padding-top:8px}
+#commentsList .comment-actions{display:block;position:relative;min-height:42px}
+#commentsList .comment-like-count{display:inline-flex;gap:6px;align-items:center;height:44px;font-size:14px;vertical-align:middle}
+.reply-slot89{display:inline}
+#commentsList .comment-actions button{color:#82c7ff;background:transparent;border:0;min-height:44px;height:auto;padding:0 10px;font-size:15px;cursor:pointer}
+#commentsList .comment-actions button:active{background:#263645}
+.thread89{margin:4px 0 8px;padding-left:10px;border-left:2px solid #404040;color:#aaa;font-size:14px}
+.thread89 .comment-item{padding:12px 0;gap:8px}
+.thread89 .comment-avatar{width:28px;height:28px;flex-basis:28px}
+.thread89 .comment-item:last-child{border:0}
+#chAv,#chName{border:0;padding:0;cursor:pointer;color:inherit;text-align:left}
+#chName{background:transparent;font-family:inherit;min-height:44px}
+#chAv:disabled,#chName:disabled{cursor:default}
+#list .ch-hits{scroll-margin-top:12px}
+</style><style>#searchHist .search-hist-head{padding:8px;display:flex;align-items:center;gap:5px}#searchHistTitle{order:-1;flex:1;white-space:nowrap;font-size:13px}#searchHist .search-hist-head button{position:static;padding:0 8px}#searchHistList{max-height:50vh;overflow-y:auto;overscroll-behavior:contain}</style>
+</head>
 <body class="watch-loading">
 <div id="watchTransition" role="status" aria-label="영상 불러오는 중"><div></div></div>
 <div id="loadingCurtain" class="loading-curtain" aria-hidden="true"></div>
@@ -166,8 +182,8 @@ html.tv-opening:not(.need-pin) #watchTransition,html.watch-doc.auth-wait:not(.ne
   <p class="watch-meta" id="watchMeta"></p>
   <table class="ch-row" id="chRow" style="display:none">
     <tr>
-      <td class="ch-av-td"><div class="ch-av" id="chAv"></div></td>
-      <td class="ch-name-td"><span class="ch-name" id="chName"></span></td>
+      <td class="ch-av-td"><button type="button" class="ch-av" id="chAv" disabled aria-label="이 채널의 영상 보기"></button></td>
+      <td class="ch-name-td"><button type="button" class="ch-name" id="chName" disabled></button></td>
       <td class="ch-sub-td"><button class="sub-btn" id="btnSub" type="button">구독</button></td>
     </tr>
   </table>
@@ -190,7 +206,7 @@ html.tv-opening:not(.need-pin) #watchTransition,html.watch-doc.auth-wait:not(.ne
       </div>
       <div class="comments-list" id="commentsList"></div>
       <div class="comments-state" id="commentsState" role="status"></div>
-      <button id="commentsAction" class="ctrl" type="button" hidden>댓글 더 보기</button>
+      <button id="commentsAction" class="ctrl" type="button" hidden>다시 시도</button>
     </div>
   </section>
 
@@ -300,6 +316,6 @@ html.tv-opening:not(.need-pin) #watchTransition,html.watch-doc.auth-wait:not(.ne
 <script src="../config.js?v=133"></script>
 <script src="../js/common.js?v=141"></script>
 <script src="../js/jsmpeg.min.js?v=133"></script>
-  <script src="../js/player.js?v=411"></script>
+  <script src="../js/player.js?v=414"></script>
 </body>
 </html>

@@ -1874,41 +1874,84 @@ async function firstCommentToken(vid) {
   return fresh && Date.now()-fresh.at < SEARCH_TTL ? fresh.token : '';
 }
 
-function readThreads(json) {
+// Only server-issued, video-bound cursors reach the replies endpoint.
+const replyPages89 = new Map();
+function replyCursor89(vid,parent,token,rows=[]) {
+  if ((!token && !rows.length) || token.length>16384) return '';
+  const cursor=require('crypto').randomBytes(16).toString('hex');
+  if (replyPages89.size>=256) replyPages89.delete(replyPages89.keys().next().value);
+  replyPages89.set(cursor,{vid,parent,token,rows,until:Date.now()+30*60*1000});
+  return cursor;
+}
+
+async function youtubeReplies(vid,parent,cursor) {
+  const state=replyPages89.get(cursor);
+  if (!state || state.vid!==vid || state.parent!==parent || Date.now()>=state.until) {
+    throw new Error('답글 목록이 만료되었습니다');
+  }
+  if (state.result) return state.result;
+  return once('replies|'+cursor,async()=>{
+    let token=state.token;
+    const items=state.rows.slice();
+    if (items.length<10 && token) {
+      const json=await httpsJson('www.youtube.com','/youtubei/v1/next?prettyPrint=false',
+        {context:innertubeContext(),continuation:token},4500,2400000);
+      if (!json || json.error) throw new Error('답글 요청 실패');
+      const page=readThreads(json,vid,true);
+      if (!page.rows.length && !page.recognized) throw new Error('답글 형식 오류');
+      const seen=new Set(items.map(x=>x.id));
+      for (const x of page.rows) if (!seen.has(x.id)) {items.push(x);seen.add(x.id);}
+      token=page.token===token || !page.rows.length ? '' : page.token;
+    }
+    const next=replyCursor89(vid,parent,token,items.slice(10));
+    state.rows=[];
+    state.result={items:items.slice(0,10),next,more:!!next};
+    return state.result;
+  });
+}
+
+function readThreads(json,vid,replies=false) {
   const entities = new Map();
   for (const mutation of json?.frameworkUpdates?.entityBatchUpdate?.mutations || []) {
     const entity = mutation?.payload?.commentEntityPayload;
     if (entity?.properties?.commentId) entities.set(entity.properties.commentId,entity);
   }
   const rows = [];
-  let token = '', newest = '';
+  let token = '', newest = '', recognized = false;
   const menu = findChild(json,'sortFilterSubMenuRenderer',0)?.subMenuItems;
   if (Array.isArray(menu) && menu[1]) newest = continuationToken(menu[1],0);
   const blocks = [...(json.onResponseReceivedEndpoints||[]),...(json.onResponseReceivedActions||[])];
   for (const block of blocks) {
     const group = block.reloadContinuationItemsCommand || block.appendContinuationItemsAction;
-    if (!group || /replies/i.test(group.targetId || '')) continue;
+    if (!group || (!replies && /replies/i.test(group.targetId || ''))) continue;
+    if (replies && /replies/i.test(group.targetId || '')) recognized=true;
     for (const row of group.continuationItems || []) {
       if (row.continuationItemRenderer && !/header/i.test(group.targetId || '')) {
         token = continuationToken(row,0);
         continue;
       }
-      const t = row.commentThreadRenderer;
+      const t = replies ? {comment:row,commentViewModel:row.commentViewModel} : row.commentThreadRenderer;
       if (!t) continue;
       const legacy = t.comment?.commentRenderer;
-      const id = legacy?.commentId || t.commentViewModel?.commentViewModel?.commentId;
+      const id = legacy?.commentId || t.commentViewModel?.commentViewModel?.commentId || t.commentViewModel?.commentId;
       const e = entities.get(id);
       const content = legacy ? textOf(legacy.contentText) : e?.properties?.content?.content;
       if (!content || !id) continue;
       const likes = legacy ? (legacy.voteCount ? textOf(legacy.voteCount) : legacy.likeCount) : e?.toolbar?.likeCountNotliked;
-      rows.push({id:String(id).slice(0,120),text:String(content).slice(0,2000),
+      const box=t.replies?.commentRepliesRenderer;
+      const moreButton=box?.moreText || box?.viewReplies?.buttonRenderer?.text;
+      const replyCount=parseKoViews(legacy?.replyCount || e?.toolbar?.replyCount || t.replyCount ||
+        textOf(moreButton) || box?.viewReplies?.buttonRenderer?.accessibility?.label || 0);
+      const continuation=box ? continuationToken(box.contents,0) || continuationToken(box.viewReplies,0) || continuationToken(box,0) : '';
+      const replyCursor=continuation && !replies ? replyCursor89(vid,String(id).slice(0,120),continuation) : '';
+      rows.push({replyCount,replyCursor,id:String(id).slice(0,120),text:String(content).slice(0,2000),
         author:String(legacy ? textOf(legacy.authorText) : e?.author?.displayName || '').slice(0,120),
         avatar:String((legacy ? legacy.authorThumbnail?.thumbnails?.[0]?.url : e?.author?.avatarThumbnailUrl) || '').slice(0,500),
         time:0,timeText:String(legacy ? textOf(legacy.publishedTimeText) : e?.properties?.publishedTime || '').slice(0,80),
         likes:likes == null || likes === '' ? null : parseKoViews(likes)});
     }
   }
-  return {rows,token,newest};
+  return {rows,token,newest,recognized};
 }
 
 async function readCommentPage(vid,order,token) {
@@ -1919,7 +1962,7 @@ async function readCommentPage(vid,order,token) {
     const body = await httpsJson('www.youtube.com','/youtubei/v1/next?prettyPrint=false',
       {context:innertubeContext(),continuation},4500,2400000);
     if (body?.error) throw new Error('댓글 요청 거절');
-    return readThreads(body);
+    return readThreads(body,vid);
   };
   let result = await read(token);
   if (initial && order==='new') {
@@ -2018,6 +2061,8 @@ async function extractComments85(vid,order,cap) {
         avatar: String(item.author_thumbnail || '').slice(0, 500),
         text: String(item.text || '').slice(0, 2000),
         likes: likes,
+        replyCount:parseKoViews(item.reply_count || item.replyCount || 0),
+        parent:String(item.parent || 'root').slice(0,120),
         time: time,
         timeText: String(item.time_text || item._time_text || item.published || item.published_time || item.comment_time_text || item.publishedTimeText || '').slice(0, 80),
       };
@@ -2026,7 +2071,20 @@ async function extractComments85(vid,order,cap) {
       var result = order === 'new' ? (b.time || 0) - (a.time || 0) : (b.likes || 0) - (a.likes || 0);
       return result;
     });
-    return comments;
+    const parents=comments.filter(x=>x.parent==='root');
+    const byParent=new Map();
+    for (const child of comments) {
+      if (child.parent==='root') continue;
+      if (!byParent.has(child.parent)) byParent.set(child.parent,[]);
+      byParent.get(child.parent).push(child);
+    }
+    for (const parent of parents) {
+      const children=byParent.get(parent.id);
+      if (!children) continue;
+      parent.replyCount=Math.max(parent.replyCount,children.length);
+      parent.replyCursor=replyCursor89(vid,parent.id,'',children);
+    }
+    return parents;
 }
 
 async function youtubeFeed(url, limit, timeout, offset) {
@@ -2212,7 +2270,7 @@ module.exports = {
   youtubeRelated,
   youtubeSuggestions,
   nextSuggestedVideo,
-  youtubeComments,
+  youtubeComments, youtubeReplies,
   youtubeSubscriptions,
   youtubeChannelVideos,
   subscriptionFeed,
