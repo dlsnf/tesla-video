@@ -39,6 +39,13 @@ html.tv-opening:not(.need-pin) #watchTransition,html.watch-doc.auth-wait:not(.ne
 #diag83 summary{cursor:pointer}
 #metrics83{white-space:pre-wrap;line-height:1.6}
 #speed83{min-width:54px;font-variant-numeric:tabular-nums}
+</style><style>
+.comments-head,.comments-head-actions{flex-wrap:wrap}
+.comments-head-actions{max-width:100%;gap:2px}
+.comments-head .comment-sort,.comments-head .comments-close{padding:0 10px;font-size:15px}
+#commentsAction{margin:0 auto 12px;display:block}
+#commentsAction[hidden]{display:none}
+.comment-author{overflow-wrap:anywhere}
 </style></head>
 <body class="watch-loading">
 <div id="watchTransition" role="status" aria-label="영상 불러오는 중"><div></div></div>
@@ -167,7 +174,7 @@ html.tv-opening:not(.need-pin) #watchTransition,html.watch-doc.auth-wait:not(.ne
   <section class="comments-box" id="commentsBox" style="display:none">
     <button class="comments-preview" id="commentsPreview" type="button">
       <span class="comments-preview-label">인기 댓글</span>
-      <span class="comments-preview-text" id="commentsPreviewText">댓글을 불러오는 중...</span>
+      <span class="comments-preview-text" id="commentsPreviewText" aria-live="polite" aria-busy="true">댓글 불러오는 중…</span>
       <span class="comments-preview-arrow" aria-hidden="true">›</span>
     </button>
     <div class="comments-panel" id="commentsPanel" hidden>
@@ -175,14 +182,15 @@ html.tv-opening:not(.need-pin) #watchTransition,html.watch-doc.auth-wait:not(.ne
         <strong>댓글</strong>
         <div class="comments-head-actions">
           <button class="comment-sort on" data-comment-sort="top" aria-pressed="true" type="button">인기순</button>
-          <button class="comment-sort" data-comment-sort="top-asc" aria-pressed="false" type="button">비인기순</button>
+          <button class="comment-sort" data-comment-sort="top-asc" aria-pressed="false" type="button">좋아요 적은순</button>
           <button class="comment-sort" data-comment-sort="new" aria-pressed="false" type="button">최신순</button>
           <button class="comment-sort" data-comment-sort="new-asc" aria-pressed="false" type="button">과거순</button>
           <button class="comments-close" id="commentsClose" type="button" aria-label="댓글 닫기">닫기</button>
         </div>
       </div>
       <div class="comments-list" id="commentsList"></div>
-      <div class="comments-state" id="commentsState"></div>
+      <div class="comments-state" id="commentsState" role="status"></div>
+      <button id="commentsAction" class="ctrl" type="button" hidden>댓글 더 보기</button>
     </div>
   </section>
 
@@ -292,6 +300,6 @@ html.tv-opening:not(.need-pin) #watchTransition,html.watch-doc.auth-wait:not(.ne
 <script src="../config.js?v=133"></script>
 <script src="../js/common.js?v=141"></script>
 <script src="../js/jsmpeg.min.js?v=133"></script>
-  <script src="../js/player.js?v=406"></script>
+  <script src="../js/player.js?v=411"></script>
 </body>
 </html>

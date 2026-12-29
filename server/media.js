@@ -1757,6 +1757,7 @@ async function fetchSuggestPage(videoId) {
       8000,
       1800000
     );
+    if (json && !json.error) saveCommentSeed(id,json);
     const secondary = findChild(json, 'secondaryResults', 0) || json;
     const items = collectSuggestFrom(secondary).filter(function (it) { return it && it.id && it.id !== id; });
     const out = { items: items, token: continuationToken(secondary, 0), done: false };
@@ -1844,23 +1845,158 @@ async function youtubeRelated(id, title, limit, extra) {
   try { return await channelNewest(channelId, offset, n, ''); } catch (e) { return []; }
 }
 
-async function youtubeComments(id, limit, offset, sort) {
-  const vid = String(id || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 11);
-  if (!/^[a-zA-Z0-9_-]{11}$/.test(vid)) return { items: [], more: false };
-  const n = Math.min(Math.max(parseInt(limit, 10) || 1, 1), 20);
-  const off = Math.max(0, parseInt(offset, 10) || 0);
-  const descending = sort !== 'top-asc' && sort !== 'new-asc';
-  const order = sort === 'new' || sort === 'new-asc' ? 'new' : 'top';
-  const key = 'comments|' + sort + '|' + vid;
-  let comments = cacheGet(commentCache, key, SEARCH_TTL);
-  if (!comments || comments.length <= off + n) {
+// Keep just the comments continuation, never the watch response or media URLs.
+const commentSeeds = new Map();
+let commentExtractorBusy = false;
+function saveCommentSeed(vid,json) {
+  const parts = json?.contents?.twoColumnWatchNextResults?.results?.results?.contents || [];
+  if (!Array.isArray(parts)) return '';
+  for (const part of parts) {
+    const section = part?.itemSectionRenderer;
+    if (!section || !/comment/i.test(String(section.targetId || section.sectionIdentifier || ''))) continue;
+    if (!Array.isArray(section.contents)) continue;
+    const row = section.contents.find(x=>x?.continuationItemRenderer);
+    const token = row && continuationToken(row,0);
+    if (token && token.length <= 16384) {
+      if (commentSeeds.size >= 32) commentSeeds.delete(commentSeeds.keys().next().value);
+      commentSeeds.set(vid,{token,at:Date.now()});
+      return token;
+    }
+  }
+  return '';
+}
+
+async function firstCommentToken(vid) {
+  const seed = commentSeeds.get(vid);
+  if (seed && Date.now()-seed.at < SEARCH_TTL) return seed.token;
+  await fetchSuggestPage(vid);
+  const fresh = commentSeeds.get(vid);
+  return fresh && Date.now()-fresh.at < SEARCH_TTL ? fresh.token : '';
+}
+
+function readThreads(json) {
+  const entities = new Map();
+  for (const mutation of json?.frameworkUpdates?.entityBatchUpdate?.mutations || []) {
+    const entity = mutation?.payload?.commentEntityPayload;
+    if (entity?.properties?.commentId) entities.set(entity.properties.commentId,entity);
+  }
+  const rows = [];
+  let token = '', newest = '';
+  const menu = findChild(json,'sortFilterSubMenuRenderer',0)?.subMenuItems;
+  if (Array.isArray(menu) && menu[1]) newest = continuationToken(menu[1],0);
+  const blocks = [...(json.onResponseReceivedEndpoints||[]),...(json.onResponseReceivedActions||[])];
+  for (const block of blocks) {
+    const group = block.reloadContinuationItemsCommand || block.appendContinuationItemsAction;
+    if (!group || /replies/i.test(group.targetId || '')) continue;
+    for (const row of group.continuationItems || []) {
+      if (row.continuationItemRenderer && !/header/i.test(group.targetId || '')) {
+        token = continuationToken(row,0);
+        continue;
+      }
+      const t = row.commentThreadRenderer;
+      if (!t) continue;
+      const legacy = t.comment?.commentRenderer;
+      const id = legacy?.commentId || t.commentViewModel?.commentViewModel?.commentId;
+      const e = entities.get(id);
+      const content = legacy ? textOf(legacy.contentText) : e?.properties?.content?.content;
+      if (!content || !id) continue;
+      const likes = legacy ? (legacy.voteCount ? textOf(legacy.voteCount) : legacy.likeCount) : e?.toolbar?.likeCountNotliked;
+      rows.push({id:String(id).slice(0,120),text:String(content).slice(0,2000),
+        author:String(legacy ? textOf(legacy.authorText) : e?.author?.displayName || '').slice(0,120),
+        avatar:String((legacy ? legacy.authorThumbnail?.thumbnails?.[0]?.url : e?.author?.avatarThumbnailUrl) || '').slice(0,500),
+        time:0,timeText:String(legacy ? textOf(legacy.publishedTimeText) : e?.properties?.publishedTime || '').slice(0,80),
+        likes:likes == null || likes === '' ? null : parseKoViews(likes)});
+    }
+  }
+  return {rows,token,newest};
+}
+
+async function readCommentPage(vid,order,token) {
+  const initial = !token;
+  token = token || await firstCommentToken(vid);
+  if (!token) return null;
+  const read = async continuation => {
+    const body = await httpsJson('www.youtube.com','/youtubei/v1/next?prettyPrint=false',
+      {context:innertubeContext(),continuation},4500,2400000);
+    if (body?.error) throw new Error('댓글 요청 거절');
+    return readThreads(body);
+  };
+  let result = await read(token);
+  if (initial && order==='new') {
+    if (!result.newest || result.newest===token) return null;
+    token = result.newest;
+    result = await read(token);
+  }
+  if (!result.rows.length) return null;
+  return {rows:result.rows,token:result.token===token ? '' : result.token};
+}
+
+async function youtubeComments(id,limit,offset,sort) {
+  const vid = String(id || '');
+  if (!/^[a-zA-Z0-9_-]{11}$/.test(vid)) return {items:[],more:false};
+  const order = sort==='new' || sort==='new-asc' ? 'new' : 'top';
+  const key = 'comments|'+order+'|'+vid;
+  const n = Math.min(20,Math.max(1,parseInt(limit,10)||1));
+  const off = Math.min(100,Math.max(0,parseInt(offset,10)||0));
+  if (off>=100) return {items:[],more:false,total:0};
+  const started=Date.now();
+  let state = cacheGet(commentCache,key,SEARCH_TTL);
+  let path = 'cache';
+  // Return a partial last page immediately. Only fetch another page on demand.
+  for (let i=0; i<6 && (!state || (off>=state.items.length && state.more)); i++) {
+    path = 'read';
+    state = await once(key,()=>requestContext.run({},async ()=>{
+      const prev = cacheGet(commentCache,key,SEARCH_TTL);
+      if (prev && (!prev.more || off<prev.items.length)) return prev;
+      let direct = null;
+      if (!prev || prev.token) {
+        try { direct = await readCommentPage(vid,order,prev?.token); }
+        catch (err) {
+          if (prev || err.aborted || err.message==='댓글 요청 거절') throw err;
+        }
+      }
+      if (prev?.token && !direct) throw new Error('댓글 추가 로드 실패');
+      const items = prev ? prev.items.slice() : [];
+      const seen = new Set(items.map(x=>x.id || JSON.stringify([x.author,x.text])));
+      const cap = Math.min(100,Math.max(21,off+n+1,prev ? prev.cap*2 : 0));
+      let batch;
+      if (direct) batch=direct.rows;
+      else {
+        if (commentExtractorBusy) throw new Error('댓글 수집 중');
+        commentExtractorBusy=true;
+        try { batch=await extractComments85(vid,order,cap); }
+        finally { commentExtractorBusy=false; }
+      }
+      for (const row of batch) {
+        const identity = row.id || JSON.stringify([row.author,row.text]);
+        if (!seen.has(identity)) { items.push(row); seen.add(identity); }
+        if (items.length>=100) break;
+      }
+      const more = items.length<100 && items.length>(prev?.items.length||0) &&
+        (direct ? !!direct.token : batch.length>=cap && cap<100);
+      const out={items,more,token:direct?.token || '',cap,source:direct?'page':'extract'};
+      cacheSet(commentCache,key,out);
+      return out;
+    }));
+  }
+  const rows = sort==='top-asc'||sort==='new-asc' ? state.items.slice().reverse() : state.items;
+  const items = rows.slice(off,off+n);
+  console.log('TV85 comments',path,state.source,Date.now()-started,items.length);
+  return {items,more:!!items.length && (off+items.length<rows.length || state.more),total:rows.length};
+}
+
+async function extractComments85(vid,order,cap) {
     const result = await ytdlpRun([
-      '--write-comments',
+      '--write-comments','--skip-download',
       '-J',
       'https://www.youtube.com/watch?v=' + vid,
-    ], { timeout: 60000, commentLimit: Math.min(Math.max(off + n + 20, 20), 100), commentSort: order });
+    ], { timeout: 18000, clients: [{client:'default',cookies:false}], commentLimit: cap, commentSort: order });
     const data = parseJsonBlob(result.stdout) || {};
-    comments = (Array.isArray(data.comments) ? data.comments : []).map(function (item) {
+    if (!Array.isArray(data.comments)) {
+      if (data.comment_count === 0) return [];
+      throw new Error('댓글 응답 없음');
+    }
+    const comments = data.comments.map(function (item) {
       if (!item) return null;
       const likeCandidates = [item.like_count, item._like_count, item.likeCount,
         item.likes, item.like_count_text, item.likeCountText, item.vote_count,
@@ -1870,7 +2006,7 @@ async function youtubeComments(id, limit, offset, sort) {
       const likesString = String(likesText == null ? '' : likesText).replace(/,/g, '').trim();
       const likes = likesString ? parseKoViews(likesString) : null;
       var rawTime = item.timestamp || item._timestamp || item.time || item.comment_time || item.published_at || item.publishedAt;
-      var time = parseInt(rawTime, 10) || 0;
+      var time = Number(rawTime) || 0;
       if (time > 100000000000) time = Math.floor(time / 1000);
       if (!time && rawTime) {
         var parsedTime = Date.parse(String(rawTime));
@@ -1888,15 +2024,9 @@ async function youtubeComments(id, limit, offset, sort) {
     }).filter(function (item) { return item && item.text; });
     comments.sort(function (a, b) {
       var result = order === 'new' ? (b.time || 0) - (a.time || 0) : (b.likes || 0) - (a.likes || 0);
-      return descending ? result : -result;
+      return result;
     });
-    cacheSet(commentCache, key, comments);
-  }
-  return {
-    items: comments.slice(off, off + n),
-    more: comments.length > off + n,
-    total: comments.length,
-  };
+    return comments;
 }
 
 async function youtubeFeed(url, limit, timeout, offset) {
