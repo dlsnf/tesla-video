@@ -32,6 +32,10 @@
     } catch (_) {}
     return 360;
   }
+  function rememberQuality107(q) {
+    if (q !== 360 && q !== 480 && q !== 720) return;
+    try { localStorage.setItem('tv83Quality',String(q)); } catch (_) {}
+  }
   quality = saved83();
   function tune83() {
     var now = Date.now();
@@ -78,10 +82,6 @@
     }
     try {
       localStorage.setItem('tv83Stats',JSON.stringify(d));
-      if (!autoQuality && !isLive) {
-        if (ok) localStorage.setItem('tv83Quality',String(a.q));
-        else if (a.q === saved83()) localStorage.removeItem('tv83Quality');
-      }
     } catch (_) {}
     show83();
   }
@@ -439,6 +439,7 @@
     }
   }
 
+  var qualityChange107 = 0;
   function setAutoQualityPreference(enabled, source) {
     enabled = !!enabled;
     if (enabled && quality >= 720) {
@@ -448,7 +449,7 @@
     var previous = autoQuality;
     if (enabled && qualityPrep) cancelQualityPrep();
     autoQuality = enabled;
-    if (enabled) { try { localStorage.removeItem('tv83Quality'); } catch (_) {} }
+    var change107 = ++qualityChange107;
     autoQualityTouched = true;
     autoQualityLoaded = true;
     autoQualityUpSince = 0;
@@ -457,9 +458,15 @@
     paintAutoQualityButton();
     debugPlayback('auto-quality-preference-changed', { enabled: autoQuality, quality: quality, source: source || 'toggle' });
     if (!autoQuality && seamPlayer && seamAutoQuality) cancelSeam('preference-disabled');
-    if (!signedIn) return true;
+    function apply107() {
+      if (enabled) { try { localStorage.removeItem('tv83Quality'); } catch (_) {} }
+      else if (!source) rememberQuality107(quality);
+    }
+    if (!signedIn) { apply107(); return true; }
     tv.post('/api/prefs', { autoQuality: autoQuality }, function (code, data) {
+      if (change107 !== qualityChange107) return;
       if (data && data.ok) {
+        apply107();
         debugPlayback('auto-quality-preference-saved', { enabled: autoQuality });
         return;
       }
@@ -8951,6 +8958,7 @@
     player = next;
     streamHeld = false;
     quality = nextQuality;
+    if(triggerReason==='manual100') rememberQuality107(nextQuality);
     if(triggerReason==='manual100'&&next.selected100){
       begin83(next.selected100);attempt83.kind100='화질';end83(true);
     }
@@ -11945,17 +11953,19 @@
 
   function chooseQuality(button) {
     var target = parseInt(button.getAttribute('data-q'), 10) || 360;
-    if (autoQuality) setAutoQualityPreference(false, 'manual-quality');
+    if (target !== 360 && target !== 480 && target !== 720) return;
+    if (autoQuality || (!autoQualityLoaded && !autoQualityTouched)) setAutoQualityPreference(false, 'manual-quality');
     if(typeof seamTriggerReason!=='undefined'&&seamTriggerReason==='manual100')cancelSeam('new-choice');
     if (qualityPrep && qualityPrep.target === target) return;
     cancelQualityPrep();
-    if (target === quality) { paintQualityButtons(); return; }
+    if (target === quality) { rememberQuality107(target); paintQualityButtons(); return; }
     var src = playing, selected83 = Date.now();
     function commit(info) {
       if(info&&info.parallel100&&!paused&&!seamPlayer&&!prerolling&&!rebuffering&&rate83()===1&&packedAhead()>=4&&beginSeamlessReconnect(false,target,true,4,'manual100')){
         seamPlayer.selected100=selected83;paintQualityButtons();return;
       }
       var at = src ? currentPos() : 0;
+      rememberQuality107(target);
       quality = target;
       paintQualityButtons();
       if (!src) return;
