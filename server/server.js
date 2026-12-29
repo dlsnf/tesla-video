@@ -295,7 +295,10 @@ app.get('/config.js', function (req, res) {
 });
 
 app.get('/api/health', async function (req, res) {
-  if (healthCache.value && Date.now() - healthCache.ts < HEALTH_TTL) {
+  // Avoid starting two extra processes during playback when both just passed.
+  const ttl = healthCache.value && healthCache.value.ok && stream.activeCount() > 0
+    ? HEALTH_TTL * 2 : HEALTH_TTL;
+  if (healthCache.value && Date.now() - healthCache.ts < ttl) {
     return res.json(Object.assign({}, healthCache.value, {
       streams: stream.activeCount(),
       maxStreams: config.MAX_STREAMS,
@@ -345,6 +348,7 @@ app.get('/api/health', async function (req, res) {
 
 app.get('/api/auth/status', function (req, res) {
   const rec = sessionOf(req);
+  if(rec)require('./resolver').warm();
   res.json({ ok: true, required: true, authed: !!rec });
 });
 
@@ -363,6 +367,7 @@ app.post('/api/auth/login', function (req, res) {
     });
   }
   noteLoginSuccess(ip);
+  require('./resolver').warm();
   const token = crypto.randomBytes(18).toString('hex');
   sessions.set(token, { pin: pin, ts: Date.now() });
   saveSessions();
@@ -513,10 +518,28 @@ app.post('/api/prefs', function (req, res) {
   sendPrefs(res, prefs.write(pin, req.body || {}));
 });
 
+const details = require('./list-details');
+app.post('/api/list-details', async function (req,res) {
+  const rows = details.take(sessionRecord(req), req.body && req.body.ticket);
+  res.setHeader('Cache-Control','private, no-store');
+  if (!rows) return res.status(404).json({ok:false});
+  try {
+    await media.fillItemStats(rows);
+    if (!clientGone()) res.json({ok:true,items:rows});
+  } catch (_) {
+    if (!clientGone()) res.status(503).json({ok:false});
+  }
+});
+
 app.get('/api/favorites', async function (req, res) {
   const pin = sessionPin(req);
   if (!pin) return res.status(401).json({ ok: false, error: 'PIN required' });
   const items = favorites.read(pin);
+  if (req.query.map === '1') return res.json({ok:true,items:items});
+  if (req.query.fast==='1') {
+    for(const item of items) if(item && item.ts)item.saved=item.ts;
+    return details.sendList(req,res,sessionRecord(req),{ok:true,items});
+  }
   const savedAt = {};
   for (var i = 0; i < items.length; i++) {
     if (items[i] && items[i].id) savedAt[items[i].id] = parseInt(items[i].ts, 10) || 0;
@@ -576,10 +599,13 @@ app.post('/api/subscriptions/toggle', async function (req, res) {
   if (!pin) return res.status(401).json({ ok: false, error: 'PIN required' });
   const out = subscriptions.toggle(pin, req.body || {});
   if (!out.ok) return res.status(400).json(out);
-  if (out.on && out.channel_id) {
+  out.items = subscriptions.readDecorated(pin);
+  res.json(out);
+  const row = out.items.find(c=>c.channel_id===out.channel_id);
+  if (out.on && row && !subscriptions.looksLikeAvatar(row.thumbnail)) {
     try {
       const meta = await media.channelMeta(out.channel_id, (req.body && (req.body.name || req.body.uploader || req.body.channel)) || '');
-      if (meta) {
+      if (meta && subscriptions.isOn(pin,out.channel_id)) {
         subscriptions.patch(pin, out.channel_id, {
           name: meta.name,
           thumbnail: meta.avatar || meta.thumbnail || '',
@@ -587,8 +613,6 @@ app.post('/api/subscriptions/toggle', async function (req, res) {
       }
     } catch (e) {}
   }
-  out.items = subscriptions.readDecorated(pin);
-  res.json(out);
 });
 
 app.get('/api/subscriptions/feed', async function (req, res) {
@@ -630,8 +654,9 @@ app.get('/api/subscriptions/channel', async function (req, res) {
   const phase = quick ? '미리받기' : '상세';
   console.log('[tesla-video subs] ' + phase + ' 시작 ' + (ch.name || ch.channel_id) + ' ' + ch.channel_id + ' offset=' + offset);
   try {
-    const items = await media.youtubeChannelVideos(ch.channel_id, req.query.limit || 16, ch.name, offset, { stamp: false });
-    if (!quick) await media.fillItemStats(items);
+    const items = await media.youtubeChannelVideos(ch.channel_id, req.query.limit || 16, ch.name, offset, { stamp: false, preview:offset===0, passive:quick && req.query.passive==='1' });
+    if (quick && req.query.passive==='1' && !items.length) return res.json({ok:false,passive:true,items:[]});
+    if (!quick && req.query.fast !== '1') await media.fillItemStats(items);
     console.log('[tesla-video subs] ' + phase + ' 완료 ' + (ch.name || ch.channel_id) + ' ' + ch.channel_id + ' items=' + ((items && items.length) || 0));
     if (!offset && items && items[0]) {
       subscriptions.patch(pin, ch.channel_id, {
@@ -644,7 +669,7 @@ app.get('/api/subscriptions/channel', async function (req, res) {
     const updated = subscriptions.readDecorated(pin).filter(function (x) {
       return x.channel_id === ch.channel_id;
     })[0] || ch;
-    res.json({ ok: true, quick: quick, channel: updated, items: items || [], more: !!(items && items.length >= 8) });
+    details.sendList(req,res,sessionRecord(req),{ ok: true, quick: quick, channel: updated, items: items || [], more: !!(items && items.length >= 8) });
   } catch (e) {
     console.log('[tesla-video subs] ' + phase + ' 실패 ' + (ch.name || ch.channel_id) + ' ' + ch.channel_id + ' ' + String((e && e.message) || e).slice(0, 180));
     res.status(500).json({ ok: false, error: e.message.slice(0, 180), items: [] });
@@ -671,6 +696,19 @@ app.get('/api/subscriptions/check', async function (req, res) {
   res.json({ ok: true, items: subscriptions.readDecorated(pin) });
 });
 
+const charts = new Map();
+function popular(n) {
+  const hit = charts.get(n);
+  if (hit && hit.until > Date.now()) return hit.value;
+  const entry = {until:Date.now()+120000};
+  entry.value = youtubeOauth.mostPopular(n).then(rows => {
+    if (!rows || !rows.length) charts.delete(n);
+    return rows;
+  }, e => {charts.delete(n); throw e;});
+  charts.set(n,entry);
+  return entry.value;
+}
+
 app.get('/api/youtube/home', async function (req, res) {
   try {
     const n = Math.min(Math.max(parseInt(req.query.limit, 10) || 24, 1), 40);
@@ -683,7 +721,7 @@ app.get('/api/youtube/home', async function (req, res) {
       if (clientGone()) return;
       if (custom) {
         if (wantStats && custom.items && custom.items.length) await media.fillItemStats(custom.items);
-        return res.json({
+        return details.sendList(req,res,sessionRecord(req),{
           ok: true,
           source: 'custom',
           quick: !wantStats,
@@ -696,11 +734,11 @@ app.get('/api/youtube/home', async function (req, res) {
     if (offset > 0) {
       const extra = await media.youtubeHome(n, offset);
       if (clientGone()) return;
-      await media.fillItemStats(extra);
-      return res.json({ ok: true, source: 'more', items: extra || [], more: !!(extra && extra.length >= n) });
+      if (req.query.fast !== '1') await media.fillItemStats(extra);
+      return details.sendList(req,res,sessionRecord(req),{ ok: true, source: 'more', items: extra || [], more: !!(extra && extra.length >= n) });
     }
     let items = [];
-    try { items = await youtubeOauth.mostPopular(n); } catch (e) { items = null; }
+    try { items = await popular(n); } catch (e) { items = null; }
     if (!items || !items.length) {
       try {
         items = await Promise.race([
@@ -710,11 +748,9 @@ app.get('/api/youtube/home', async function (req, res) {
       } catch (e2) { items = []; }
     }
     items = items || [];
-    if (!items.length) {
-      items = await media.youtubeHome(n);
-    }
-    await media.fillItemStats(items);
-    res.json({ ok: true, source: 'popular', items: items || [], more: !!(items && items.length >= 8) });
+
+    if (req.query.fast !== '1') await media.fillItemStats(items);
+    details.sendList(req,res,sessionRecord(req),{ ok: true, source: 'popular', items: items || [], more: !!(items && items.length >= 8) });
   } catch (e) {
     if (clientGone() || (e && e.aborted) || res.writableEnded) return;
     res.status(500).json({ ok: false, error: e.message.slice(0, 180) });
@@ -752,10 +788,9 @@ app.get('/api/youtube/search', async function (req, res) {
     }
     preferred.forEach(addCh);
     (data.channels || []).forEach(addCh);
-    await media.fillChannelAvatars(channels);
     const found = data.items || [];
-    await media.fillItemStats(found);
-    res.json({ ok: true, items: found, channels: channels, more: found.length >= Math.min(parseInt(req.query.limit, 10) || 16, 16) });
+    if (req.query.fast !== '1') await Promise.all([media.fillChannelAvatars(channels),media.fillItemStats(found)]);
+    details.sendList(req,res,sessionRecord(req),{ ok: true, items: found, channels: channels, more: found.length >= Math.min(parseInt(req.query.limit, 10) || 16, 16) });
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message.slice(0, 180) });
   }
@@ -789,9 +824,9 @@ app.get('/api/youtube/channel', async function (req, res) {
     if (!id && !name) return res.status(400).json({ ok: false, error: '채널 없음', items: [] });
     const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
     const limit = req.query.limit || 24;
-    const items = await media.youtubeChannelVideos(id, limit, name, offset);
-    await media.fillItemStats(items);
-    res.json({ ok: true, items: items, more: !!(items && items.length >= Math.min(parseInt(limit, 10) || 16, 16)) });
+    const items = await media.youtubeChannelVideos(id, limit, name, offset, {preview:req.query.fast === '1'});
+    if (req.query.fast !== '1') await media.fillItemStats(items);
+    details.sendList(req,res,sessionRecord(req),{ ok: true, items: items, more: !!(items && items.length >= Math.min(parseInt(limit, 10) || 16, 16)) });
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message.slice(0, 180), items: [] });
   }
@@ -804,8 +839,8 @@ app.get('/api/youtube/suggest', async function (req, res) {
     const payload = pick === 'next'
       ? { items: await media.nextSuggestedVideo(id), more: false }
       : await media.youtubeSuggestions(id, req.query.limit, req.query.offset);
-    await media.fillItemStats(payload.items);
-    res.json({ ok: true, items: payload.items || [], more: !!payload.more });
+    if (pick !== 'next' && req.query.fast !== '1') await media.fillItemStats(payload.items);
+    details.sendList(req,res,sessionRecord(req),{ ok: true, items: payload.items || [], more: !!payload.more });
   } catch (e) {
     res.status(500).json({ ok: false, error: String((e && e.message) || e).slice(0, 180), items: [] });
   }
@@ -822,9 +857,9 @@ app.get('/api/youtube/related', async function (req, res) {
       uploaded: req.query.uploaded || 0,
       pick: req.query.pick || '',
     });
-    await media.fillItemStats(items);
+    if (req.query.fast !== '1') await media.fillItemStats(items);
     const n = Math.min(Math.max(parseInt(req.query.limit, 10) || 8, 1), 24);
-    res.json({ ok: true, items: items, more: !!(items && items.length >= Math.min(n, 8)) });
+    details.sendList(req,res,sessionRecord(req),{ ok: true, items: items, more: !!(items && items.length >= Math.min(n, 8)) });
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message.slice(0, 180) });
   }
@@ -902,6 +937,12 @@ app.get('/api/youtube/subscriptions', async function (req, res) {
   }
 });
 
+// Cached clients may still post speculative requests. Never start a lookup.
+app.post('/api/media/prepare',function(req,res){
+  res.setHeader('Cache-Control','no-store');
+  res.sendStatus(sessionPin(req)?204:401);
+});
+
 app.get('/api/media/info', async function (req, res) {
   try {
     const input = req.query.url || req.query.id || '';
@@ -967,6 +1008,7 @@ app.use('/api', function (req, res) {
   res.status(404).json({ ok: false, error: 'not found' });
 });
 
+app.use(require('./assets')(config.PUBLIC_DIR));
 app.use(express.static(config.PUBLIC_DIR, {
   index: 'index.html',
   etag: false,
@@ -983,17 +1025,12 @@ app.get('*', function (req, res, next) {
 });
 
 const server = app.listen(config.PORT, config.BIND_HOST, function () {
+  require('./resolver').startIdle(()=>stream.activeCount());
   console.log('테슬라 비디오  http://' + config.BIND_HOST + ':' + config.PORT);
   console.log('PUBLIC_BASE=' + (config.PUBLIC_BASE || '/'));
   console.log('PIN ' + (config.ACCESS_PIN ? 'enabled' : 'disabled'));
   if (config.COOKIES_FILE) console.log('cookies: ' + config.COOKIES_FILE);
-  setTimeout(function () {
-    media.youtubeHome(24).then(function (items) {
-      console.log('home cache ready: ' + items.length);
-    }).catch(function (e) {
-      console.log('home cache skip: ' + (e.message || e));
-    });
-  }, 800);
+
 });
 
 const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false });

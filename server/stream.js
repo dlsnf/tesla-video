@@ -1,6 +1,6 @@
 'use strict';
 
-const fs = require('fs');
+
 const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
@@ -173,29 +173,11 @@ function seekParts(start, isLive) {
   return { coarse: 0, fine: s };
 }
 
-function cookieHeader() {
-  var p = '';
-  try { p = config.getCookiesFile ? config.getCookiesFile() : ''; } catch (e) { return ''; }
-  if (!p) return '';
-  var text = '';
-  try { text = fs.readFileSync(p, 'utf8'); } catch (e2) { return ''; }
-  var parts = [];
-  text.split(/\r?\n/).forEach(function (line) {
-    if (!line || line.charAt(0) === '#') return;
-    var c = line.split('\t');
-    if (c.length < 7) return;
-    var domain = String(c[0] || '').toLowerCase();
-    if (domain.indexOf('youtube') < 0 && domain.indexOf('google') < 0) return;
-    parts.push(c[5] + '=' + c[6]);
-  });
-  return parts.join('; ');
-}
-
 function headerString(h) {
   var lines = [];
   if (h && typeof h === 'object') {
     Object.keys(h).forEach(function (k) {
-      if (h[k] == null || h[k] === '') return;
+      if (h[k] == null || h[k] === '' || !/^[a-z0-9-]+$/i.test(k) || /[\r\n]/.test(String(h[k]))) return;
       lines.push(k + ': ' + h[k]);
     });
   }
@@ -204,9 +186,8 @@ function headerString(h) {
     lines.push('Referer: https://www.youtube.com/');
     lines.push('Origin: https://www.youtube.com');
   }
-  var hasCookie = lines.some(function (l) { return /^Cookie:/i.test(l); });
-  var ck = cookieHeader();
-  if (ck && !hasCookie) lines.push('Cookie: ' + ck);
+  // Use only headers selected for this input. Never concatenate a global
+  // cookie file into requests for unrelated media origins.
   return lines.join('\r\n') + '\r\n';
 }
 
@@ -232,6 +213,7 @@ function netInput(url, coarse, isLive, headers, opts) {
   }
   // VOD is deliberately produced ahead of real time so the browser has a
   // meaningful reserve before a brief network or decoder hiccup.
+  if (opts.quick) a.push('-threads','2','-probesize','512k','-analyzeduration','750000');
   if (!opts.noRate) a.push('-readrate', isLive ? '1.0' : '4');
   a.push('-i', url);
   return a;
@@ -284,7 +266,7 @@ function encodeTs(info, timestampOffset) {
     '-ar', '44100',
     '-ac', '2',
     '-f', 'mpegts',
-    '-flush_packets', '0',
+    '-flush_packets', '1',
     '-muxdelay', '0',
     '-muxpreload', '0',
     '-stats',
@@ -341,15 +323,17 @@ function startVideo(info, start, opts) {
   if (info.type === 'youtube' && !info.isLive && Number(start) > 2 && info.videoUrl && info.audioUrl) {
     return startYoutubeSeek(info, start, opts);
   }
+  const initial = {quick:info.type==='youtube' && !info.isLive && !Number(start) &&
+    [info.videoUrl,info.audioUrl].every(u=>u && /^https:/.test(u) && !/m3u8|manifest/i.test(u))};
   const sk = seekParts(start, info.isLive);
   const args = ['-hide_banner', '-loglevel', 'warning', '-fflags', '+genpts+discardcorrupt', '-err_detect', 'ignore_err'];
   if (info.audioUrl && info.audioUrl !== info.videoUrl) {
-    Array.prototype.push.apply(args, netInput(info.videoUrl, sk.coarse, info.isLive, info.videoHeaders));
-    Array.prototype.push.apply(args, netInput(info.audioUrl, sk.coarse, info.isLive, info.audioHeaders));
+    Array.prototype.push.apply(args, netInput(info.videoUrl, sk.coarse, info.isLive, info.videoHeaders, initial));
+    Array.prototype.push.apply(args, netInput(info.audioUrl, sk.coarse, info.isLive, info.audioHeaders, initial));
     if (sk.fine > 0) args.push('-ss', String(sk.fine));
     args.push('-map', '0:v:0', '-map', '1:a:0');
   } else {
-    Array.prototype.push.apply(args, netInput(info.videoUrl, sk.coarse, info.isLive, info.videoHeaders));
+    Array.prototype.push.apply(args, netInput(info.videoUrl, sk.coarse, info.isLive, info.videoHeaders, initial));
     if (sk.fine > 0) args.push('-ss', String(sk.fine));
     args.push('-map', '0:v:0', '-map', '0:a:0?');
   }
@@ -400,6 +384,29 @@ function scaledVideoBitrate(quality, low, requestedScale) {
   return Math.max(100, Math.round(baseKbps * scale)) + 'k';
 }
 
+// A numeric substring in a media URL or timestamp is not an HTTP status.
+function httpFailure(text) {
+  const match = /\b(?:HTTP(?:\/\d+(?:\.\d+)?)?(?:\s+error)?|server returned|status code)\s*[:=]?\s*([45]\d\d)\b/i.exec(text);
+  if (match) return match[1];
+  return /\b(?:forbidden|HTTP error|unauthorized)\b/i.test(text) ? 'unknown' : '';
+}
+
+// Only a fresh, direct VOD which has sent nothing can reuse its inputs.
+function transientStart(info,start,legacy,sent,attempt,rejected,errors) {
+  if(attempt || sent || rejected || legacy || parseStart(start)!==0 ||
+     info.type!=='youtube' || info.isLive || !(info.duration>0))return false;
+  if(!/connection reset by peer|connection timed out|temporary failure in name resolution|network is unreachable/i.test(errors))return false;
+  if(/forbidden|unauthori[sz]ed|expired|\b[45]\d\d\b|invalid data|certificate|http error/i.test(errors))return false;
+  return [info.videoUrl,info.audioUrl].every(function(value){
+    try{
+      const u=new URL(value);
+      const expiry=Number(u.searchParams.get('expire'));
+      return u.protocol==='https:' && Number.isFinite(expiry) && expiry*1000>Date.now()+300000 &&
+        !/m3u8|manifest/i.test(value);
+    }catch(_){return false;}
+  });
+}
+
 function attachWsStream(ws, input, quality, start, extra) {
   if (!allowedPlayInput(input)) {
     sendJson(ws, { type: 'error', message: 'YouTube/Twitch 주소만 재생할 수 있습니다' });
@@ -426,16 +433,26 @@ function attachWsStream(ws, input, quality, start, extra) {
   let closed = false;
   let flushTimer = null;
   let heartbeatTimer = null;
+  let sourceRefreshTimer = null;
   let clientHold = false;
   let legacySeek = !!(extra && extra.legacySeek);
   let flushWs = function () {};
-  const slot = { kind: 'video', kill: function () { killProc(ffmpeg); } };
+  // Retire ownership before signalling the process. A pending lookup or
+  // a late process exit must never start a replacement encoder.
+  const slot = { kind: 'video', kill: function () {
+    if (closed) return;
+    const phase = ffmpeg ? 'encode' : 'lookup';
+    cleanup();
+    console.log('TV43 replaced ' + phase);
+    try { ws.close(4001, 'replaced'); } catch (_) {}
+  } };
   active.add(slot);
 
   function cleanup() {
     if (closed) return;
     closed = true;
     if (flushTimer) { clearInterval(flushTimer); flushTimer = null; }
+    if (sourceRefreshTimer) { clearTimeout(sourceRefreshTimer); sourceRefreshTimer = null; }
     if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
     active.delete(slot);
     killProc(ffmpeg);
@@ -482,22 +499,32 @@ function attachWsStream(ws, input, quality, start, extra) {
   // Handlers are already attached. Waiting here only delayed yt-dlp.
   function beginEncode() {
   if (closed || ws.readyState !== 1) return;
-  media.resolveSource(input, quality).then(function (info) {
-    if (closed) return;
-    sendJson(ws, { type: 'meta', title: info.title, duration: info.duration, isLive: info.isLive, id: info.id });
+  let lookup, cacheAge;
+  const selectedAt = Date.now();
+  let resolvedAt, recoveredAt, deniedAt;
+  media.resolveSource(input, quality, false, (mode,age)=>{lookup=mode;cacheAge=age;}).then(function (info) {
+    if (closed || ws.readyState !== 1) { cleanup(); return; }
+    resolvedAt = Date.now();
+    sendJson(ws, { type: 'meta', lookup, title: info.title, duration: info.duration, isLive: info.isLive, id: info.id });
     sendStatus(ws, parseStart(start) > 2 ? '지정한 위치부터 받는 중...' : 'MPEG1 스트림 시작...');
+    info = Object.assign({},info);
     info.fps = extra && extra.fps === 30 ? 30 : 24;
     info.bitrate = scaledVideoBitrate(quality, !!(extra && extra.low), extra && extra.videoScale);
     var encodeAttempt = 0;
+    var rejectedOnce = false;
     ffmpeg = startVideo(info, start, { format: extra && extra.format, legacySeek: legacySeek });
-    slot.kill = function () { killProc(ffmpeg); };
 
     var pending = [];
     var pendingBytes = 0;
     var mpegSent = 0;
     var errBuf = '';
-    var sourceRejectedSeen = false;
-    var sourceRefreshTimer = null;
+    var sourceRejectedSeen = '';
+    function recordHttp(text) {
+      const status = httpFailure(text);
+      if (status && (!sourceRejectedSeen || sourceRejectedSeen === 'unknown')) sourceRejectedSeen = status;
+      return !!status;
+    }
+
     // Keep several seconds of encoded media available before applying socket
     // backpressure. This lets the browser refill audio after a decode hiccup.
     var SEND_CAP = 768 * 1024;
@@ -552,7 +579,6 @@ function attachWsStream(ws, input, quality, start, extra) {
       else resumeOut();
     };
     flushTimer = setInterval(flushWs, 40);
-    slot.kill = function () { if (flushTimer) clearInterval(flushTimer); killProc(ffmpeg); };
 
     function bindMpeg(cur) {
       if (!cur) return;
@@ -563,6 +589,10 @@ function attachWsStream(ws, input, quality, start, extra) {
       if (cur.stdin) swallowErr(cur.stdin);
       cur.stdout.on('data', function (chunk) {
         if (!streamDebugSent) {
+          const now = Date.now();
+          console.log('TV46 first '+(lookup||'unknown')+' '+(resolvedAt-selectedAt)+' '+
+            (deniedAt ? deniedAt-resolvedAt : 0)+' '+(recoveredAt && deniedAt ? recoveredAt-deniedAt : 0)+' '+
+            (now-(recoveredAt||resolvedAt))+' '+(now-selectedAt));
           streamDebugSent = true;
           sendJson(ws, {
             type: 'stream-debug',
@@ -579,11 +609,11 @@ function attachWsStream(ws, input, quality, start, extra) {
         pending.push(chunk);
         pendingBytes += chunk.length;
         if (pendingBytes >= PENDING_CAP) pauseOut();
-        if (pendingBytes >= 32 * 1024) flushWs();
+        if (mpegSent === chunk.length || pendingBytes >= 32 * 1024) flushWs();
       });
       cur.stderr.on('data', function (d) {
         var text = d.toString();
-        if (/403|forbidden|http error/i.test(text)) sourceRejectedSeen = true;
+        recordHttp(errBuf.slice(-64) + text);
         var timeRe = /(?:^|[\s\r])time=(\d+):(\d+):(\d+(?:\.\d+)?)/g;
         var timeHit = null;
         var timeMatch;
@@ -601,8 +631,7 @@ function attachWsStream(ws, input, quality, start, extra) {
         cur._buddy.stderr.on('data', function (d) {
           var s = d.toString().replace(/\s+/g, ' ').trim();
           if (s) {
-            if (/403|forbidden|http error/i.test(s)) {
-              sourceRejectedSeen = true;
+            if (recordHttp(s)) {
               sendStatus(ws, 'YouTube 주소를 갱신하는 중...');
               if (!sourceRefreshTimer) {
                 sourceRefreshTimer = setTimeout(function () {
@@ -637,12 +666,12 @@ function attachWsStream(ws, input, quality, start, extra) {
         }
         drain();
       }
-      cur.on('close', function (code) {
-        if (closed) {
+      cur.on('close', function (code, signal) {
+        if (closed || ws.readyState !== 1) {
           cleanup();
           return;
         }
-        var sourceRejected = sourceRejectedSeen || /403|forbidden|http error/i.test(errBuf);
+        var sourceRejected = sourceRejectedSeen || httpFailure(errBuf);
         // An empty, clean close after a VOD seek is a known CDN range edge
         // case. Do not retry the same request and then mark playback ended;
         // switch the client to the yt-dlp section-reader fallback instead.
@@ -654,23 +683,64 @@ function attachWsStream(ws, input, quality, start, extra) {
         // Only retry inside this socket when the client has not received a real
         // stream yet. After playback is underway, a late exit must not start a
         // second encode into the same player.
+        if (!mpegSent && sourceRejected === '403' && info.type === 'youtube' &&
+            !info.isLive && !legacySeek) {
+          console.log('TV46 denied ' + (rejectedOnce ? 'repeat' : lookup || 'unknown'));
+          // Fresh lookups have no older URL to replace. Only refresh a saved URL.
+          // /media/info can win the race just before the socket arrives.
+          // A result younger than five seconds is still the same selection.
+          const recent = lookup==='hit' && Number.isFinite(cacheAge) && cacheAge<5000;
+          console.log('TV66 denied '+(rejectedOnce?'repeat':recent?'recent':lookup==='hit'?'cached':'fresh'));
+          const freshDenied = recent || lookup === 'new' || lookup === 'join';
+          if (freshDenied || rejectedOnce || encodeAttempt >= 2) {
+            console.log('TV50 denied '+(rejectedOnce ? 'repeat' : lookup || 'unknown')+' '+(Date.now()-selectedAt));
+            media.invalidateSource(info.id,info);
+            closeAfterDrain({type:'error', message:'영상을 재생할 수 없습니다. 영상 제공처가 요청을 거절했습니다 (403).'});
+            return;
+          }
+          rejectedOnce = true;
+          deniedAt = Date.now();
+        }
         if (mpegSent < 8000 && encodeAttempt < 2) {
+          const reason = signal ? 'signal' : sourceRejected ? 'http' :
+            /timed out|timeout/i.test(errBuf) ? 'timeout' :
+            /connection reset|network is unreachable|temporary failure/i.test(errBuf) ? 'network' :
+            /could not find codec parameters|not enough frames|unspecified size|increase.*probesize/i.test(errBuf) ? 'probe' :
+            /invalid data|invalid argument/i.test(errBuf) ? 'invalid' :
+            /cannot allocate memory|resource temporarily unavailable/i.test(errBuf) ? 'resources' :
+            code===0 ? 'empty' : 'other';
+          if (sourceRejected) console.log('TV45 HTTP '+sourceRejected);
+          console.log('TV43 retry '+reason+' '+(legacySeek?'legacy':parseStart(start)>2?'seek':'start')+' '+(mpegSent?'partial':'zero'));
+          const reuse=transientStart(info,start,legacySeek,mpegSent,encodeAttempt,sourceRejected,errBuf);
           encodeAttempt += 1;
-          try { media.invalidateSource(info && info.id); } catch (eInv) {}
-          sendStatus(ws, parseStart(start) > 2 ? '지정한 위치부터 다시 받는 중...' : '다시 연결하는 중...');
+          if(!reuse){
+            try { media.invalidateSource(info && info.id,info); } catch (eInv) {}
+          }
+          console.log('TV_START_RETRY '+(reuse?'reuse':'refresh')+' '+encodeAttempt);
+          sendStatus(ws, sourceRejected === '403' && rejectedOnce ? '저장된 재생 주소를 갱신하는 중...' : parseStart(start) > 2 ? '지정한 위치부터 다시 받는 중...' : '다시 연결하는 중...');
           var resumeOffset = Math.max(0, lastEncodedSec - 0.5);
           var resumeStart = parseStart(start) + resumeOffset;
-          media.resolveSource(input, quality).then(function (fresh) {
-            if (closed) return;
-            info = fresh;
+          (reuse ? Promise.resolve(info) : media.resolveSource(input, quality)).then(function (fresh) {
+            if (closed || ws.readyState !== 1) { cleanup(); return; }
+            if (deniedAt) {
+              recoveredAt = Date.now();
+              if(fresh.videoUrl===info.videoUrl && fresh.audioUrl===info.audioUrl &&
+                 headerString(fresh.videoHeaders)===headerString(info.videoHeaders) &&
+                 headerString(fresh.audioHeaders)===headerString(info.audioHeaders)){
+                console.log('TV66 denied unchanged');
+                media.invalidateSource(fresh.id,fresh);
+                closeAfterDrain({type:'error',message:'영상을 재생할 수 없습니다. 영상 제공처가 요청을 거절했습니다 (403).'});
+                return;
+              }
+            }
+            info = Object.assign({},fresh);
             info.fps = extra && extra.fps === 30 ? 30 : 24;
             info.bitrate = scaledVideoBitrate(quality, !!(extra && extra.low), extra && extra.videoScale);
             mpegSent = 0;
             errBuf = '';
-            sourceRejectedSeen = false;
+            sourceRejectedSeen = '';
             if (sourceRefreshTimer) { clearTimeout(sourceRefreshTimer); sourceRefreshTimer = null; }
             ffmpeg = startVideo(info, resumeStart, { format: extra && extra.format, legacySeek: legacySeek, timestampOffset: resumeOffset });
-            slot.kill = function () { if (flushTimer) clearInterval(flushTimer); killProc(ffmpeg); };
             bindMpeg(ffmpeg);
           }).catch(function (e) {
             sendJson(ws, { type: 'error', message: (e && e.message || '시크 실패').slice(0, 180) });

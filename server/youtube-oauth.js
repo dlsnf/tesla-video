@@ -14,6 +14,7 @@ function httpsRequest(options, body) {
       res.on('data', function (c) { data += c; });
       res.on('end', function () { resolve({ status: res.statusCode, body: data }); });
     });
+    req.setTimeout(8000, () => req.destroy(new Error('YouTube API timeout')));
     req.on('error', reject);
     if (body) req.write(body);
     req.end();

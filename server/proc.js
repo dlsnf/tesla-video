@@ -33,13 +33,14 @@ function run(cmd, args, opts) {
       stdio: ['ignore', 'pipe', 'pipe'],
       env: process.env,
     });
-    let out = Buffer.alloc(0);
-    let err = Buffer.alloc(0);
+    const out = [];
+    const err = [];
     let done = false;
 
     const timer = setTimeout(function () {
       if (done) return;
       done = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
       try { killTree(child); } catch (e) {}
       reject(new Error(cmd + ' timeout'));
     }, timeoutMs);
@@ -47,26 +48,29 @@ function run(cmd, args, opts) {
     function onAbort() {
       if (done) return;
       done = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
       clearTimeout(timer);
       try { killTree(child); } catch (e) {}
       reject(abortedError());
     }
     if (signal) signal.addEventListener('abort', onAbort);
 
-    child.stdout.on('data', function (d) { out = Buffer.concat([out, d]); });
-    child.stderr.on('data', function (d) { err = Buffer.concat([err, d]); });
+    child.stdout.on('data', function (d) { if (!done) out.push(d); });
+    child.stderr.on('data', function (d) { if (!done) err.push(d); });
     child.on('error', function (e) {
       if (done) return;
       done = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
       clearTimeout(timer);
       reject(e);
     });
     child.on('close', function (code) {
       if (done) return;
       done = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
       clearTimeout(timer);
-      const stdout = out.toString('utf8');
-      const stderr = err.toString('utf8');
+      const stdout = Buffer.concat(out).toString('utf8');
+      const stderr = Buffer.concat(err).toString('utf8');
       if (code === 0 || stdout.trim()) {
         resolve({ stdout: stdout, stderr: stderr, code: code });
         return;

@@ -42,7 +42,7 @@
   // a long scheduled queue make video recovery visibly late.
   var AUDIO_QUEUE_SEC = 3.5;
   var AUDIO_CUT_FADE_SEC = 0.008;
-  var BUFFER_SEEK_MAX_SEC = 12;
+  var BUFFER_SEEK_MAX_SEC = 60;
   var BUFFER_SEEK_MARGIN_SEC = 1;
   var SEEK_AUDIO_PREROLL_SEC = 3;
   var PREROLL_SEC = 3;
@@ -97,7 +97,7 @@
   // preroll path instead of the mid-play catch-up path.
   var startupPauseHeld = false;
   var lastStreamErr = '';
-  var netBytes = 0;
+  var netBytes = 0, firstPacketAt = 0;
   var lastNetGrowthAt = 0;
   var pauseNet0 = -1;
   var streamHeld = false;
@@ -203,23 +203,35 @@
     try { if (x.readyState !== 4) x.abort(); } catch (e) {}
   }
 
+  // Invalidate only reads whose callbacks the new view would already ignore.
+  function discardReads(prefix) {
+    function matches(r) { return r.kind === 'GET' && r.path.indexOf(prefix) === 0; }
+    netParked = netParked.filter(function (r) { return !matches(r); });
+    netLive.slice().forEach(function (r) { if (matches(r)) forgetLive(r.x); });
+  }
+
+  function invalidateCommentReads() {
+    commentsRequestSeq++;
+    discardReads('/api/youtube/comments?');
+  }
+
   function suspendForNextVideo() {
+    if (qualityPrep) cancelQualityPrep();
+    cancelDetails();
+    forgetLive(subStatsRequest);
     cancelPassivePlaybackLoads();
     nextNetHold = true;
     sendStreamCtrl(true, true);
-    var kept = [];
+    var pending = netLive.slice();
     var i;
-    for (i = 0; i < netLive.length; i++) {
-      var rec = netLive[i];
-      if (rec.essential || (rec.x && rec.x.readyState === 4)) {
-        kept.push(rec);
+    for (i = 0; i < pending.length; i++) {
+      var rec = pending[i];
+      if (rec.essential || rec.kind==='POST' || (rec.x && rec.x.readyState === 4)) {
         continue;
       }
-      rec.dropped = true;
       netParked.push({ kind: rec.kind, path: rec.path, body: rec.body, cb: rec.cb });
-      try { if (rec.x && rec.x.readyState !== 4) rec.x.abort(); } catch (e) {}
+      forgetLive(rec.x);
     }
-    netLive = kept;
   }
 
   function releaseNextNetHold() {
@@ -233,6 +245,7 @@
   // The list page is leaving. Drop every open list request so the watch
   // page can use the connection immediately.
   function dropPageLoads() {
+    if (qualityPrep) cancelQualityPrep();
     beginReq();
     if (relatedTimer) { clearTimeout(relatedTimer); relatedTimer = null; }
     subsWarmGen++;
@@ -295,7 +308,7 @@
   function paintQualityButtons() {
     var buttons = document.querySelectorAll('.qbtn');
     for (var i = 0; i < buttons.length; i++) {
-      var selected = (parseInt(buttons[i].getAttribute('data-q'), 10) || 360) === quality;
+      var selected = (parseInt(buttons[i].getAttribute('data-q'), 10) || 360) === (qualityPrep ? qualityPrep.target : quality);
       buttons[i].classList.toggle('on', selected);
       buttons[i].setAttribute('aria-pressed', selected ? 'true' : 'false');
     }
@@ -308,6 +321,7 @@
       return false;
     }
     var previous = autoQuality;
+    if (enabled && qualityPrep) cancelQualityPrep();
     autoQuality = enabled;
     autoQualityTouched = true;
     autoQualityLoaded = true;
@@ -471,7 +485,7 @@
   var relatedShareId = '';
   var relatedShareSeq = 0;
   var sharedSubLoadId = '';
-  var subStatsInflightId = '';
+  var subStatsInflightId = '', subStatsRequest=null;
   var subsWarmGen = 0;
   var subsWarmId = '';
   var subsWarmXhr = null;
@@ -536,11 +550,81 @@
   var commentsPrefetching = { top: false, new: false };
   var commentsRequestSeq = 0;
 
-  function beginReq() { return ++reqSeq; }
+  // Fetch statistics only after cards have been painted. Never replace the scrolling list.
+  var detailRequests = [];
+  function cancelDetails() {
+    var pending = detailRequests.splice(0);
+    pending.forEach(function (x) { forgetLive(x); });
+  }
+  function fastList(url, callback) {
+    var seq = reqSeq;
+    return tv.get(url + (url.indexOf('?')<0?'?':'&') + 'fast=1', function (code,data) {
+      callback(code,data);
+      if (!stillReq(seq) || !data || !data.details || !data.items) return;
+      var feed = currentFeed;
+      var play = playReq;
+      var valid = function () { return stillReq(seq) && play === playReq && currentFeed === feed; };
+      function later() {
+        if (!valid() || !list) return;
+        if (stage && playing && !stageFrameReady && !paused) {
+          if (Date.now() - start < 50000) setTimeout(later,700);
+          return;
+        }
+        var xhr = tv.post('/api/list-details',{ticket:data.details},function (status,extra) {
+          var index = detailRequests.indexOf(xhr);
+          if (index >= 0) detailRequests.splice(index,1);
+          if (!valid() || !extra || !extra.ok) return;
+          var map = Object.create(null);
+          extra.items.forEach(function (row) { map[row.id] = row; });
+          function merge(item) {
+            var row = item && map[item.id];
+            if (!row) return;
+            if (row.views > 0) item.views = row.views;
+            if (row.uploaded > 0) item.uploaded = row.uploaded;
+            if (typeof row.members === 'boolean') item.members = row.members;
+          }
+          [data.items,libRaw,lastItems].forEach(function (rows) { if (rows) rows.forEach(merge); });
+          if (feed === 'home' && pager.mode === 'home' && repairHome(seq)) return;
+          var cards = list.querySelectorAll('.yt-card[data-id]');
+          var byId = Object.create(null);
+          data.items.forEach(function (row) { byId[row.id] = row; });
+          for (var i=0; i<cards.length; i++) {
+            var card = cards[i], item = byId[card.getAttribute('data-id')];
+            if (!item) continue;
+            var stats = card.querySelector('.tv-stats');
+            var views = tv.fmtViews(item.views);
+            var fields = [views ? '조회수 ' + views : cleanName(item.views_text || ''),tv.fmtAgo(item.uploaded) || cleanName(item.published || '')].filter(Boolean);
+            if (stats && fields.length) { stats.textContent = fields.join(' · '); stats.hidden = false; }
+            if (item.views) card.setAttribute('data-views',item.views);
+            if (item.uploaded) card.setAttribute('data-uploaded',item.uploaded);
+            var badge = card.querySelector('.members-only');
+            if (item.members) {
+              card.setAttribute('data-members','1');
+              var cell = card.querySelector('.yt-card-text');
+              if (cell && !badge) {
+                badge = document.createElement('div');
+                badge.className = 'members-only';
+                badge.textContent = '회원전용 영상';
+                cell.appendChild(badge);
+              }
+            } else if (item.members === false) {
+              card.removeAttribute('data-members');
+              if (badge) badge.parentNode.removeChild(badge);
+            }
+          }
+        });
+        if (xhr) detailRequests.push(xhr);
+      }
+      var start = Date.now();
+      setTimeout(later,350);
+    });
+  }
+
+  function beginReq() { cancelDetails(); return ++reqSeq; }
   function stillReq(seq) { return seq === reqSeq; }
   // Playback keeps its own generation. A tab or channel list must not retire
   // an in-flight /api/media/info response, or the stage spinner never ends.
-  function beginPlay() { return ++playReq; }
+  function beginPlay() { forgetLive(subStatsRequest); cancelDetails(); return ++playReq; }
   function stillPlay(seq) { return seq === playReq; }
 
   function commentTime(ts, text) {
@@ -607,6 +691,14 @@
     }
   }
 
+  function previewInView() {
+    var el = $('commentsPreview');
+    if (!el || document.hidden || document.fullscreenElement || document.webkitFullscreenElement) return false;
+    var rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.right > 0 &&
+      rect.top < window.innerHeight && rect.left < window.innerWidth;
+  }
+
   function resetComments(id, type) {
     commentsId = type === 'youtube' ? String(id || '') : '';
     commentsOffset = 0;
@@ -616,7 +708,7 @@
     commentsSort = 'top';
     commentsCache = { top: [], new: [] };
     commentsPrefetching = { top: false, new: false };
-    commentsRequestSeq++;
+    invalidateCommentReads();
     updateCommentSortButtons();
     var box = $('commentsBox');
     var panel = $('commentsPanel');
@@ -627,7 +719,16 @@
     if (list) list.innerHTML = '';
     if ($('commentsPreviewText')) $('commentsPreviewText').textContent = commentsId ? '댓글을 불러오는 중...' : '';
     setCommentsState('', false);
-    if (commentsId) loadComments(1, true);
+    // Don't start another extraction in parallel with the first frames.
+    var resetSeq=commentsRequestSeq;
+    if (commentsId) setTimeout(function previewWhenReady(){
+      if (resetSeq!==commentsRequestSeq || commentsOpened || !commentsId || ended) return;
+      if (!stageFrameReady || prerolling || rebuffering || playbackNeedsPipe() || !previewInView()) {
+        setTimeout(previewWhenReady,2000);
+        return;
+      }
+      loadComments(1,true);
+    },10000);
   }
 
   function loadComments(limit, previewOnly) {
@@ -683,7 +784,7 @@
       renderCommentsLoading();
       loadComments(10, false);
     }
-    prefetchComments('new');
+    // Alternate sort is fetched on selection.
   }
 
   function closeComments() {
@@ -702,7 +803,7 @@
     if (!commentsOpened) return;
     if (!/^(?:top|top-asc|new|new-asc)$/.test(sort) || commentsSort === sort) return;
     commentsSort = sort;
-    commentsRequestSeq++;
+    invalidateCommentReads();
     commentsLoading = false;
     commentsOffset = 0;
     commentsMore = false;
@@ -733,24 +834,6 @@
     loadComments(10, false);
   }
 
-  function prefetchComments(sort) {
-    if (!commentsId || commentsPrefetching[sort] || commentsCache[sort].length) return;
-    commentsPrefetching[sort] = true;
-    tv.get('/api/youtube/comments?id=' + encodeURIComponent(commentsId) + '&limit=20&offset=0&sort=' + sort, function (code, data) {
-      commentsPrefetching[sort] = false;
-      if (!data || !data.ok) return;
-      commentsCache[sort] = data.items || [];
-      // A prefetched descending list must never replace an active ascending
-      // sort; the ascending request has its own server-side ordering.
-      if (commentsOpened && commentsSort === sort && $('commentsList')) {
-        commentsOffset = commentsCache[sort].length;
-        commentsMore = !!data.more;
-        $('commentsList').innerHTML = commentsCache[sort].map(commentHtml).join('');
-        setCommentsState(commentsMore ? '아래로 내리면 더 불러옵니다' : '댓글 끝', false);
-      }
-    });
-  }
-
   function isBotErr(s) {
     return /봇이 아님|not a bot|Sign in to confirm|봇으로 차단|페이지를 새로고침해야|page needs to be reloaded|Forbidden|403|format is not available/i.test(String(s || ''));
   }
@@ -777,7 +860,7 @@
     var repeatMatch = String(t || '').match(/^(\d+)초 (?:후|뒤에) (?:다시 재생합니다|다음 영상을 재생합니다)$/);
     if (stageStatus) {
       var membersMsg = String(t || '') === '회원전용 영상입니다';
-      var showStageStatus = membersMsg || /재생할 수 없|플레이어 오류|시작하지 못했습니다|받지 못했습니다|이동하지 못했습니다/.test(String(t || ''));
+      var showStageStatus = membersMsg || /다른 영상 재생으로 중지|재생할 수 없|플레이어 오류|시작하지 못했습니다|받지 못했습니다|이동하지 못했습니다/.test(String(t || ''));
       var canRetry = showStageStatus && !membersMsg;
       var stageText = $('stageStatusText');
       if (stageText) stageText.textContent = showStageStatus ? t : '';
@@ -814,7 +897,8 @@
 
   function stageBusyCover() {
     if (membersShownId && playing && membersShownId === videoIdFromSrc(playing)) return true;
-    if (paused && stageFrameReady && !prerolling && !rebuffering && !pipePending && !watchDetailLoading) return false;
+    // A delayed title request must never cover a playable frame.
+    if (stageFrameReady && (paused || stagePrerollReady) && !prerolling && !rebuffering && !pipePending) return false;
     return !!(watchDetailLoading || pipePending || prerolling || rebuffering || (player && !stageFrameReady));
   }
 
@@ -831,7 +915,10 @@
     var on = stageBusyCover();
     var next = on ? 'stage-loading-bg on' : 'stage-loading-bg';
     if (bg.className !== next) bg.className = next;
-    if (!on && stageFrameReady) clearWatchPoster();
+    if (!on && stageFrameReady && bg.getAttribute('data-poster') === '1') {
+      clearWatchPoster();
+      fitStage();
+    }
   }
 
   function applyWatchPreview(src) {
@@ -862,9 +949,11 @@
       paintSeekBar();
     }
     var bg = $('stageLoadingBg');
+    if (bg && !rec.thumbnail) clearWatchPoster();
     if (bg && rec.thumbnail) {
       bg.style.backgroundImage = 'url("' + String(rec.thumbnail).replace(/["\\\n\r]/g, '') + '")';
       bg.setAttribute('data-poster', '1');
+      fitStage();
     }
     if ($('loadingCurtain')) $('loadingCurtain').className = 'loading-curtain';
     if (document.body && document.body.classList) document.body.classList.remove('watch-loading');
@@ -876,15 +965,98 @@
       syncStageCover();
       return;
     }
-    var playbackShown = stageFrameReady && stagePrerollReady && !prerolling && !rebuffering && !pipePending && !watchDetailLoading;
+    var playbackShown = stageFrameReady && stagePrerollReady && !prerolling && !rebuffering && !pipePending;
     var textLoading = !playbackShown && /지정한 위치로 이동 중|불러오는 중/.test(String(status || ''));
     var waitingForPlayback = !!player && (!stageFrameReady || !stagePrerollReady);
     var busy = textLoading || waitingForPlayback || prerolling || rebuffering || pipePending || watchDetailLoading;
-    stageLoader.className = (nextVidBusy || (!paused && busy)) ? 'stage-loader on' : 'stage-loader';
+    var statusBox = $('stageStatus');
+    var blocked = statusBox && statusBox.classList.contains('on');
+    var visible = !blocked && (nextVidBusy || (!playbackShown && busy && (!paused || !stageFrameReady || pipePending)));
+    var cls = visible ? 'stage-loader on' : 'stage-loader';
+    if (stageLoader.className !== cls) stageLoader.className = cls;
+    if (visible) {
+      var phase = pipePending ? '불러오는 중' : rebuffering ? '버퍼 채우는 중' : netBytes > 0 ? '재생 준비 중' :
+        (player && player.source && player.source.__tvMetaSeen) ? '첫 데이터 대기 중' : '영상 주소 확인 중';
+      if (/영상 주소를 다시 확인하는 중/.test(String(status || ''))) phase = status;
+      if (/다시 연결|다시 받는|재연결|다시 준비/.test(String(status || ''))) phase = '다시 연결하는 중';
+      if (stageLoader.getAttribute('data-phase') !== phase) {
+        stageLoader.setAttribute('data-phase', phase);
+      }
+      var line = $('st');
+      if (line) {
+        if (line.textContent !== phase) line.textContent = phase;
+        line.__loadingPhase = phase;
+      }
+    } else {
+      var previous = $('st');
+      if (previous && previous.__loadingPhase) {
+        // Do not erase a later pause, denial or playback error.
+        if (previous.textContent === previous.__loadingPhase) previous.textContent = '';
+        previous.__loadingPhase = '';
+      }
+    }
     syncStageCover();
     syncCenterIconCover();
   }
 
+  // Local, opt-in startup trace. Never persist a URL, video ID or PIN.
+  var tvClock=(function(){
+    var enabled=false, key='tv_start_clock18', pending=null, box=null, hide=null;
+    var stamps=null, attempt=0, retries=0;
+    try{
+      var flag=/(?:^|[?&])timing=([01])(?:&|$)/.exec(window.location.search);
+      if(flag)sessionStorage.setItem(key,flag[1]);
+      enabled=sessionStorage.getItem(key)==='1';
+      if(enabled && stage){
+        var raw=sessionStorage.getItem(key+'_click');
+        sessionStorage.removeItem(key+'_click');
+        var data=JSON.parse(raw);
+        if(data && Number.isFinite(data.at) && Date.now()>=data.at && Date.now()-data.at<30000)pending={at:data.at};
+      }
+    }catch(_){}
+    if(!enabled)return null;
+    function paint(){
+      if(!stamps)return;
+      try{
+        if(!box){
+          box=document.createElement('div');
+          box.style.cssText='position:absolute;z-index:9999;top:16%;left:3%;max-width:93%;pointer-events:none;background:rgba(0,0,0,.83);padding:7px 10px;border-radius:6px;color:white;font:14px/1.5 sans-serif;white-space:pre-wrap';
+          $('playerBox').appendChild(box);
+        }
+        function sec(a,b){return a!=null && b!=null && b>=a?((b-a)/1000).toFixed(2)+'초':'…';}
+        var t=stamps;
+        box.textContent=t.label+' · 시도 '+attempt+(retries?' · 서버 재연결 '+retries:'')+' · '+(t.click==null?'연결부터':'선택부터')+' '+sec(t.click==null?t.ws:t.click,t.start)+
+          '\n화면 전환 '+(t.click==null?'—':sec(t.click,t.ws))+' · 주소 응답 '+sec(t.ws,t.meta)+
+          '\n첫 데이터 '+sec(t.meta,t.data)+' · 첫 디코딩 '+sec(t.data,t.frame)+' · 재생 대기 '+sec(t.frame,t.start);
+        box.style.display='block';
+        if(t.start!=null)hide=setTimeout(function(){box.style.display='none';},20000);
+      }catch(_){}
+    }
+    return {
+      reconnect:function(){if(stamps && stamps.start==null){retries++;paint();}},
+      source:function(mode){
+        if(!stamps || stamps.start!=null)return;
+        stamps.label=mode==='hit'?'캐시 사용':mode==='join'?'진행 중인 조회 공유':mode==='new'?'새 조회':'확인 불가';
+      },
+      select:function(){
+        var clicked={at:Date.now()};
+        attempt=0; retries=0;
+        if(!stage)try{sessionStorage.setItem(key+'_click',JSON.stringify(clicked));}catch(_){}
+        else pending=clicked;
+      },
+      launch:function(){
+        clearTimeout(hide);
+        attempt=pending?1:attempt+1;
+        stamps={ws:Date.now(),click:pending?pending.at:null,label:'응답 대기'};
+        pending=null;
+        paint();
+      },
+      mark:function(k){
+        if(!stamps || stamps.start!=null || stamps[k]!=null)return;
+        stamps[k]=Date.now();paint();
+      }
+    };
+  })();
   function debugPlayback(label, extra) {
     if (!playbackDebug || !window.console || !console.log) return;
     var data = extra || {};
@@ -988,14 +1160,15 @@
     return false;
   }
 
-  // Resume only after a full minute. A saved point under 60 seconds
+  // Only videos longer than ten minutes can resume. A point under 60 seconds
   // starts from the beginning. The last 3% still starts over.
   var RESUME_MIN_SEC = 60;
+  var RESUME_MIN_DURATION_SEC = 10 * 60;
   var RESUME_TAIL_RATIO = 0.03;
 
   function resumeLimits(dur) {
     dur = parseFloat(dur) || 0;
-    if (!(dur > RESUME_MIN_SEC)) return null;
+    if (!(dur > RESUME_MIN_DURATION_SEC)) return null;
     var minRemain = dur * RESUME_TAIL_RATIO;
     if (dur - RESUME_MIN_SEC < minRemain) return null;
     return { minPos: RESUME_MIN_SEC, minRemain: minRemain };
@@ -1851,7 +2024,7 @@
       if (watched) stats.push(watched + ' 재생');
       if (prog.at) stats.push(tv.fmtDur(prog.at) + '부터');
     }
-    if (stats.length) html += '<div class="d">' + escapeHtml(stats.join(' · ')) + '</div>';
+    html += '<div class="d tv-stats"' + (stats.length ? '' : ' hidden') + '>' + escapeHtml(stats.join(' · ')) + '</div>';
     if (it.reason) html += '<div class="d">' + escapeHtml(it.reason) + '</div>';
     html += '</td></tr></table></div>';
     return html;
@@ -1910,13 +2083,23 @@
       if (!stillReq(seq) || pager.mode !== mode) return;
       pager.busy = false;
       var add = uniqueNew(pagerKeepsLib(mode) ? libRaw : lastItems, (data && data.items) || []);
+      if (mode === 'home' && data && data.ok && Array.isArray(data.items)) {
+        add = add.filter(homePublic);
+        if (!add.length) {
+          pager.offset += data.items.length;
+          pager.more = !!data.items.length && data.more === true;
+          paintMoreBar();
+          completeHomePage(seq, 2);
+          return;
+        }
+      }
       if (!data || !data.ok || !add.length) {
         pager.more = false;
         paintMoreBar();
         return;
       }
       var pageOffset = pager.offset;
-      pager.offset += add.length;
+      pager.offset += mode === 'home' ? data.items.length : add.length;
       pager.more = mode === 'home' ? data.more === true : (data.more !== false && add.length >= 8);
       if (pagerKeepsLib(mode)) {
         libRaw = libRaw.concat(add);
@@ -1930,18 +2113,18 @@
       if (mode === 'home' && data.quick) refreshHomeStats(seq, pageOffset);
     };
     if (pager.mode === 'home') {
-      tv.get('/api/youtube/home?limit=' + limit + '&offset=' + pager.offset, done);
+      fastList('/api/youtube/home?limit=' + limit + '&offset=' + pager.offset, done);
     } else if (pager.mode === 'search') {
       var chQ = (currentFeed && currentFeed !== 'search') ? '&channels=0' : '';
-      tv.get('/api/youtube/search?q=' + encodeURIComponent(pager.q) + '&limit=' + limit + '&offset=' + pager.offset + chQ, done);
+      fastList('/api/youtube/search?q=' + encodeURIComponent(pager.q) + '&limit=' + limit + '&offset=' + pager.offset + chQ, done);
     } else if (pager.mode === 'ytchannel') {
-      tv.get('/api/youtube/channel?id=' + encodeURIComponent(pager.id) + '&name=' + encodeURIComponent(pager.name) + '&limit=' + limit + '&offset=' + pager.offset, done);
+      fastList('/api/youtube/channel?id=' + encodeURIComponent(pager.id) + '&name=' + encodeURIComponent(pager.name) + '&limit=' + limit + '&offset=' + pager.offset, done);
     } else if (pager.mode === 'subchannel') {
-      tv.get('/api/subscriptions/channel?id=' + encodeURIComponent(pager.id) + '&limit=' + limit + '&offset=' + pager.offset, done);
+      fastList('/api/subscriptions/channel?id=' + encodeURIComponent(pager.id) + '&limit=' + limit + '&offset=' + pager.offset, done);
     } else if (pager.mode === 'related') {
-      tv.get('/api/youtube/related?id=' + encodeURIComponent((watchItem && watchItem.id) || '') + relatedRequestExtra() + '&limit=' + limit + '&offset=' + pager.offset, done);
+      fastList('/api/youtube/related?id=' + encodeURIComponent((watchItem && watchItem.id) || '') + relatedRequestExtra() + '&limit=' + limit + '&offset=' + pager.offset, done);
     } else if (pager.mode === 'suggest') {
-      tv.get('/api/youtube/suggest?id=' + encodeURIComponent((watchItem && watchItem.id) || '') + '&limit=' + limit + '&offset=' + pager.offset, done);
+      fastList('/api/youtube/suggest?id=' + encodeURIComponent(suggestTargetId() || pager.id || '') + '&limit=' + limit + '&offset=' + pager.offset, done);
     } else {
       pager.busy = false;
       pager.more = false;
@@ -3145,11 +3328,13 @@
   }
 
   function fetchSubStats(id, seq) {
-    if (subStatsInflightId === id) return;
+    if (subStatsInflightId === id || (subVideoCache[id] && subVideoCache[id].detailed)) return;
+    forgetLive(subStatsRequest);
     subStatsInflightId = id;
     logSubs('상세 확인 시작 · ' + subChannelName(id) + ' · ' + id);
     subPriority++;
-    tv.get('/api/subscriptions/channel?id=' + encodeURIComponent(id) + '&limit=16', function (code, data) {
+    var detail = subStatsRequest = tv.get('/api/subscriptions/channel?id=' + encodeURIComponent(id) + '&limit=16', function (code, data) {
+      if(subStatsRequest===detail) subStatsRequest=null;
       if (subPriority > 0) subPriority--;
       if (subStatsInflightId === id) subStatsInflightId = '';
       if (!data || !data.ok || !data.items) {
@@ -3209,10 +3394,15 @@
       }
       paintSubItems(id, base, data.more);
     });
+    if(detail) detail.onabort=function(){
+      if(subPriority>0)subPriority--;
+      if(subStatsRequest===detail){subStatsRequest=null;subStatsInflightId='';}
+    };
   }
 
   function refreshSubStats(id, seq) {
-    if (subStatsReady(id)) {
+    if (subVideoCache[id] && subVideoCache[id].detailed) return;
+    if (!nextNetHold && subStatsReady(id)) {
       pendingSubStats = null;
       subStatsStableChannel = '';
       subStatsStableSince = 0;
@@ -3232,7 +3422,7 @@
         subStatsStableSince = 0;
         return;
       }
-      if (!subStatsReady(request.id)) {
+      if (nextNetHold || !subStatsReady(request.id)) {
         subStatsTimer = setTimeout(check, 500);
         return;
       }
@@ -3255,8 +3445,8 @@
 
   function warmDelay() {
     if (subPriority > 0) return 600;
-    if (playing) return 2500;
-    return 2000;
+    if (playing) return 2000;
+    return currentFeed==='subs' ? 240 : 800;
   }
 
   // Hold background channel work through playback startup and preroll.
@@ -3299,7 +3489,7 @@
         warmOtherChannels();
         return;
       }
-      if (nextVidBusy || playbackNeedsPipe() || subPriority > 0) {
+      if (nextVidBusy || (kind !== 'suggest' && (playbackNeedsPipe() || subPriority > 0))) {
         relatedTimer = setTimeout(startWhenReady, 500);
         return;
       }
@@ -3343,7 +3533,7 @@
         return;
       }
       playbackFeedBusy = true;
-      playbackFeedXhr = tv.get('/api/youtube/suggest?id=' + encodeURIComponent(videoId) + '&limit=' + RELATED_PAGE, function (code, data) {
+      playbackFeedXhr = fastList('/api/youtube/suggest?id=' + encodeURIComponent(videoId) + '&limit=' + RELATED_PAGE, function (code, data) {
         if (token !== playbackFeedToken) return;
         if (data && data.ok) suggestCacheItem = { id: videoId, data: data, at: Date.now() };
         finish();
@@ -3502,8 +3692,9 @@
       ? ('/api/youtube/suggest?id=' + encodeURIComponent(id) + '&limit=' + RELATED_PAGE)
       : (kind === 'related'
         ? ('/api/youtube/related?id=' + encodeURIComponent(id) + relatedRequestExtra() + '&limit=' + RELATED_PAGE)
-        : '/api/favorites');
+        : '/api/favorites?map=1');
     logSubs('목록 미리받기 · ' + label);
+    if(kind!=='favs')url+='&fast=1';
     var request = tv.get(url, function (code, data) {
       if (watchPrefetchXhr === request) watchPrefetchXhr = null;
       if (gen !== watchPrefetchGen) return;
@@ -3562,7 +3753,7 @@
         setTimeout(step, 600);
         return;
       }
-      var prefetchVideoId = watchPrefetchVideoId();
+      var prefetchVideoId = currentFeed==='subs' && nextWarmId() ? '' : watchPrefetchVideoId();
       if (prefetchVideoId && watchPrefetchId !== prefetchVideoId) {
         var prefetchKind = nextWatchPrefetchKind(prefetchVideoId);
         if (!prefetchKind) watchPrefetchId = prefetchVideoId;
@@ -3588,7 +3779,7 @@
         }
         subsWarmId = nextId;
         logSubsStart('미리받기', nextId);
-        var request = tv.get('/api/subscriptions/channel?id=' + encodeURIComponent(nextId) + '&limit=16&quick=1', function (code, data) {
+        var request = tv.get('/api/subscriptions/channel?id=' + encodeURIComponent(nextId) + '&limit=16&quick=1&passive=1', function (code, data) {
           if (subsWarmXhr === request) subsWarmXhr = null;
           if (subsWarmId === nextId) subsWarmId = '';
           var paint = subsWarmPaint && subsWarmPaint.id === nextId ? subsWarmPaint : null;
@@ -3605,6 +3796,11 @@
               mergeOpenChannel(nextId, data.channel);
             }
           } else {
+            if (paint && stillReq(paint.seq) && currentFeed==='subs' && selectedCh===nextId) {
+              subsWarmPaint=null;
+              openChannel(nextId);
+              return;
+            }
             markSubFailed(nextId, (data && data.error) || '응답 없음');
             logSubsEnd('미리받기 실패', nextId, (data && data.error) || '응답 없음');
             if (paint && stillReq(paint.seq) && currentFeed === 'subs' && selectedCh === nextId) {
@@ -3633,6 +3829,7 @@
     opts = opts || {};
     var ch = subChannelById(id);
     if (!ch || !id) return;
+    if (subStatsRequest && subStatsInflightId!==id) forgetLive(subStatsRequest);
     if (currentFeed !== 'subs') resetLib();
     setChip('subs');
     showLibTools(true, 'subs');
@@ -3732,6 +3929,8 @@
     showLibTools(true, 'list');
     showSubsRail(false);
     resetPager('home');
+    pager.homeBudget = 3;
+    pager.homeFallback = false;
     saveBrowseState();
     var remembered = paintRemembered(feedSnap.home, '영상을 불러오지 못했습니다');
     var keptY = remembered ? listScrollY() : 0;
@@ -3742,34 +3941,94 @@
       renderSkeleton();
       setFeedSpin(false);
     }
-    tv.get('/api/youtube/home?limit=16', function (code, data) {
+    fastList('/api/youtube/home?limit=16', function (code, data) {
       if (!stillReq(seq) || currentFeed !== 'home') return;
       setFeedSpin(false);
       if (code === 401) { setStatus('PIN이 필요합니다. 새로고침 후 다시 입력하세요.'); return; }
       if (!data || !data.ok || !data.items || !data.items.length) {
         if (remembered) return;
         setStatus((data && data.error) ? (data.error + ' → 인기 영상으로 대체') : '홈 실패, 인기 영상으로 대체');
-        tv.get('/api/youtube/search?q=' + encodeURIComponent('인기 급상승') + '&limit=16', function (c2, d2) {
-          if (!stillReq(seq) || currentFeed !== 'home') return;
-          libRaw = ((d2 && d2.items) || []).slice();
-          lastChannels = [];
-          pager.offset = libRaw.length;
-          pager.more = !!(d2 && d2.more);
-          paintMoreBar();
-          applyLibView('영상을 불러오지 못했습니다');
-          rememberFeedSnap('home');
-        });
+        completeHomePage(seq, 0);
         return;
       }
       setStatus(data.source === 'custom' ? '맞춤 추천' : '최근 인기');
-      libRaw = (data.items || []).slice();
-      pager.offset = libRaw.length;
+      libRaw = data.items.filter(homePublic);
+      if (!libRaw.length) delete feedSnap.home;
+      pager.offset = data.items.length;
       pager.more = data.more === true;
       paintMoreBar();
-      applyLibView('영상을 불러오지 못했습니다');
+      applyLibView(libRaw.length ? '영상을 불러오지 못했습니다' : '공개 추천 영상을 찾는 중...');
       rememberFeedSnap('home');
       if (remembered) restoreListScroll(keptY);
       if (data.quick) refreshHomeStats(seq, 0);
+      completeHomePage(seq, 3);
+    });
+  }
+
+  // The first custom batch is a preview. A nonzero offset waits for the
+  // server's queued recommendations. Share the pager lock with More.
+  function homePublic(row) { return row && row.members !== true; }
+  function repairHome(seq) {
+    if (!stillReq(seq) || currentFeed !== 'home' || pager.mode !== 'home') return false;
+    var next = libRaw.filter(homePublic);
+    if (next.length === libRaw.length) return false;
+    var y = listScrollY();
+    libRaw = next;
+    if (!next.length) delete feedSnap.home;
+    applyLibView(pager.homeFallback ? '표시할 공개 영상이 없습니다' : '공개 추천 영상을 찾는 중...');
+    rememberFeedSnap('home');
+    restoreListScroll(y);
+    completeHomePage(seq,3);
+    return true;
+  }
+  function completeHomePage(seq, budget) {
+    if (!stillReq(seq) || currentFeed !== 'home' || pager.mode !== 'home' ||
+        pager.busy || libRaw.length >= 16) return;
+    if (!budget || !pager.more || !pager.offset || pager.homeBudget === 0) {
+      if (!libRaw.length && !pager.homeFallback) {
+        pager.homeFallback = true;
+        pager.busy = true;
+        fastList('/api/youtube/search?q=' + encodeURIComponent('인기 급상승') + '&limit=16', function(code,data) {
+          if (!stillReq(seq) || currentFeed !== 'home' || pager.mode !== 'home') return;
+          pager.busy = false;
+          pager.more = !!(code === 200 && data && data.ok && data.more);
+          pager.offset = data && Array.isArray(data.items) ? data.items.length : 0;
+          libRaw = code === 200 && data && data.ok && Array.isArray(data.items) ? data.items.filter(homePublic) : [];
+          setStatus('최근 인기');
+          applyLibView('표시할 공개 영상이 없습니다');
+          paintMoreBar();
+          rememberFeedSnap('home');
+        });
+      }
+      return;
+    }
+    if (typeof pager.homeBudget === 'number') pager.homeBudget--;
+    var off = pager.offset, count = 16 - libRaw.length;
+    pager.busy = true;
+    paintMoreBar();
+    fastList('/api/youtube/home?limit=' + count + '&offset=' + off, function (code, data) {
+      if (!stillReq(seq) || currentFeed !== 'home' || pager.mode !== 'home') return;
+      pager.busy = false;
+      paintMoreBar();
+      if (pager.offset !== off) return;
+      if (code === 401) { setStatus('PIN이 필요합니다. 새로고침 후 다시 입력하세요.'); return; }
+      if (code !== 200 || !data || !data.ok ||
+          (data.source !== 'custom' && data.source !== 'more') || !Array.isArray(data.items)) {
+        if (!libRaw.length) completeHomePage(seq, 0);
+        return;
+      }
+      var add = uniqueNew(libRaw, data.items.filter(homePublic)).slice(0, count);
+      pager.offset += data.items.length;
+      if (add.length) {
+        var y = listScrollY();
+        libRaw = libRaw.concat(add);
+        applyLibView();
+        restoreListScroll(y);
+      }
+      pager.more = data.more === true;
+      paintMoreBar();
+      rememberFeedSnap('home');
+      completeHomePage(seq, data.items.length ? budget - 1 : 0);
     });
   }
 
@@ -3787,7 +4046,7 @@
       libRaw[i] = src;
       changed = true;
     }
-    if (!changed) return;
+    if (!changed || repairHome(reqSeq)) return;
     var y = pageScrollY();
     applyLibView('영상을 불러오지 못했습니다');
     paintMoreBar();
@@ -3826,7 +4085,7 @@
       renderSkeleton();
       setFeedSpin(false);
     }
-    tv.get('/api/favorites', function (code, data) {
+    fastList('/api/favorites', function (code, data) {
       if (!stillReq(seq) || currentFeed !== 'favs') return;
       setFeedSpin(false);
       if (!data || !data.ok) {
@@ -3996,7 +4255,7 @@
   }
 
   function loadFavMap(cb) {
-    tv.get('/api/favorites', function (code, data) {
+    tv.get('/api/favorites?map=1', function (code, data) {
       favIds = {};
       if (data && data.ok && data.items) {
         for (var i = 0; i < data.items.length; i++) favIds[data.items[i].id] = data.items[i];
@@ -4283,7 +4542,7 @@
     resetPager('ytchannel', { id: id, name: (ch && ch.name) || '' });
     renderSkeleton();
     showSearchBack(!!searchBack);
-    tv.get('/api/youtube/channel?id=' + encodeURIComponent(id) + '&name=' + encodeURIComponent((ch && ch.name) || '') + '&limit=16', function (code, data) {
+    fastList('/api/youtube/channel?id=' + encodeURIComponent(id) + '&name=' + encodeURIComponent((ch && ch.name) || '') + '&limit=16', function (code, data) {
       if (!stillReq(seq) || pager.mode !== 'ytchannel' || pager.id !== id) return;
       if (!data || !data.ok) {
         setStatus((data && data.error) || '채널 영상을 불러오지 못했습니다');
@@ -4334,7 +4593,7 @@
       if (stage) scrollWatchResults();
     }
     var wantChannels = userSearch;
-    tv.get('/api/youtube/search?q=' + encodeURIComponent(q) + '&limit=16' + (wantChannels ? '' : '&channels=0'), function (code, data) {
+    fastList('/api/youtube/search?q=' + encodeURIComponent(q) + '&limit=16' + (wantChannels ? '' : '&channels=0'), function (code, data) {
       if (!stillReq(seq)) return;
       if (chip && currentFeed !== chip) return;
       if (!chip && currentFeed !== 'search') return;
@@ -4936,6 +5195,24 @@
     try { return player && player.source && player.source.socket; } catch (e) { return null; }
   }
 
+  // A long pause already uses the buffered reconnect path after 60s.
+  // Release only a held VOD transport, never the decoded data or position.
+  function releaseIdleVod() {
+    if (!paused || !pauseWall || Date.now() - pauseWall < 90000 ||
+        !playing || !player || !streamHeld || !stageFrameReady || !(duration > 0) ||
+        isLive || ended || streamEnded || prerolling || rebuffering || pipePending ||
+        seamPlayer || nextVidBusy || nextNetHold || recoveringStream || !videoStartWall ||
+        !(pausePos >= 0) || !(packedAhead() >= 1 && audioAheadSec() >= 1)) return;
+    var src = player.source;
+    var sock = streamSocket();
+    if (!src || !sock || sock.readyState !== 1 || src.__hookGen !== streamGen ||
+        !src.__onClose || src.__idleSocket === sock) return;
+    disableReconnect();
+    src.__idleSocket = sock;
+    try { sock.close(1000, 'paused'); }
+    catch (e) { src.__idleSocket = null; }
+  }
+
   function sendStreamCtrl(hold, force) {
     hold = !!hold;
     if (nextNetHold && !hold) return;
@@ -5154,7 +5431,7 @@
 
   function fetchNextSubscriptionItem(channelId, currentId, done, offset, currentUploaded) {
     offset = Number(offset) || 0;
-    var pageSize = 40;
+    var pageSize = 16;
     currentUploaded = Number(currentUploaded) || 0;
     if (offset > 400 && !currentUploaded) { done(null); return; }
     if (!offset) {
@@ -5204,7 +5481,32 @@
     }, true);
   }
 
+  // Only prepare a single likely successor near the end of uninterrupted autoplay.
+  var preparedNext=null, preparingNext=false, preparedFor=-1;
+  function prepareSuccessor() {
+    if (!stage || !autoplayNext || repeatEnabled ||
+        !playing || !videoStartWall || !stageFrameReady || paused || ended || isLive ||
+        prerolling || rebuffering || document.hidden || nextVidBusy || preparingNext ||
+        preparedFor===playReq || remainSec()>38 || remainSec()<6 || audioAheadSec()<1 ||
+        Date.now()-videoStartWall<6000 || autoRunCount()>=AUTO_NEXT_LIMIT) return;
+    var generation=playReq, src=playing, channel=watchSubChannel();
+    preparedFor=generation;
+    preparingNext=true;
+    fetchNextPlaybackItem(function(item){
+      preparingNext=false;
+      if (!stillPlay(generation) || playing!==src || channel!==watchSubChannel() ||
+          !autoplayNext || repeatEnabled || ended || paused || !item || item.members ||
+          !/^[A-Za-z0-9_-]{11}$/.test(item.id||'')) return;
+      preparedNext={seq:generation,channel:channel,item:item,until:Date.now()+90000};
+      // Only remember playlist metadata. Resolve the stream on actual playback.
+    });
+  }
+
   function fetchNextPlaybackItem(done) {
+    if (preparedNext && preparedNext.seq===playReq && preparedNext.channel===watchSubChannel() && preparedNext.until>Date.now()) {
+      done(preparedNext.item);
+      return;
+    }
     var currentId = qsVal('v') || (watchItem && watchItem.id) || '';
     var sameItem = !!(watchItem && watchItem.id === currentId);
     var subChannelId = watchSubChannel();
@@ -5252,7 +5554,7 @@
   }
 
   function refreshFavCache(seq, keptY) {
-    tv.get('/api/favorites', function (code, data) {
+    fastList('/api/favorites', function (code, data) {
       if (!stillReq(seq) || currentFeed !== 'favs') return;
       setFeedSpin(false);
       if (!(data && data.ok)) return;
@@ -5290,7 +5592,7 @@
     }
     setFeedSpin(false);
     renderSkeleton();
-    tv.get('/api/favorites', function (code, data) {
+    fastList('/api/favorites', function (code, data) {
       if (!stillReq(seq) || currentFeed !== 'favs') return;
       setFeedSpin(false);
       if (data && data.ok) favCacheItem = { data: data, at: Date.now() };
@@ -5667,6 +5969,8 @@
   }
 
   function stop(keepBox) {
+    qualityNotice('');
+    if (qualityPrep) cancelQualityPrep();
     cancelSeam();
     streamGen += 1;
     pipeTok += 1;
@@ -5857,6 +6161,8 @@
     hint = hint || {};
     opts = opts || {};
     clearStartupLoadWatch();
+    discardReads('/api/media/info?');
+    discardReads('/api/youtube/comments?');
     releaseNextNetHold();
     var id = hint.id || videoIdFromSrc(src) || '';
     if (membersShownId && membersShownId === id && watchItem && watchItem.id === id) {
@@ -5925,7 +6231,7 @@
       avatar: ''
     };
     paintWatchMeta({ views: hint.views || 0, uploaded: hint.uploaded || 0 });
-    commentsRequestSeq++;
+    invalidateCommentReads();
     commentsId = '';
     commentsLoading = false;
     if ($('commentsList')) $('commentsList').innerHTML = '';
@@ -5954,6 +6260,7 @@
   }
 
   function showWatchDetailLoading(src) {
+    discardReads('/api/media/info?');
     watchDetailLoading = true;
     var id = videoIdFromSrc(src) || '';
     if ($('npTitle')) $('npTitle').textContent = '불러오는 중...';
@@ -5978,7 +6285,7 @@
       star.setAttribute('data-star', id);
       paintStarEl(star, !!(id && favIds[id]));
     }
-    commentsRequestSeq++;
+    invalidateCommentReads();
     commentsLoading = false;
     commentsOpened = false;
     var panel = $('commentsPanel');
@@ -6027,11 +6334,18 @@
     updateStageLoader(st ? st.textContent : '');
   }
 
+  function keepStreamOnInfoLoss(code, src, info) {
+    return (code === 0 || code === 502 || code === 503 || code === 504) &&
+      !(info && info.ok === false) && playing === src && !!player && !!player.source &&
+      player.source.__hookGen === streamGen && !!player.source.__tvMetaSeen && !ended;
+  }
+
   function playUrl(src, seek, opts) {
     opts = opts || {};
     attemptedPlaySrc = src || '';
     attemptedPlayAt = seek || 0;
     var keepList = !!opts.keepList;
+    var firstSuggest = '';
     var sameSrc = playing === src;
     var skipInfo = !!opts.skipInfo && duration > 0 && durationSource === src && sameWatch(src);
     if (!sameSrc && !skipInfo) showWatchDetailLoading(src);
@@ -6056,6 +6370,7 @@
     pendingSeekRatio = null;
     if (!opts.recovery) prerollRecoveryCount = 0;
     var playSeq = beginPlay();
+    preparedNext=null;
     var listSeq = beginReq();
     var keepPaused = !!opts.keepPaused;
     preservedStageFrame = '';
@@ -6150,6 +6465,13 @@
         return;
       }
       if (!info || !info.ok) {
+        // A transport failure on the parallel metadata request should not
+        // tear down a confirmed stream. Keep access errors authoritative.
+        if (keepStreamOnInfoLoss(code, src, info)) {
+          watchDetailLoading = false;
+          updateStageLoader('');
+          return;
+        }
         stop(true);
         soundResyncing = false;
         clearStartupLoadWatch();
@@ -6168,7 +6490,7 @@
           return;
         }
         watchDetailLoading = false;
-        setStatus((info && info.error) || '영상을 열 수 없습니다. 다른 영상을 선택해 보세요.');
+        setStatus('영상을 재생할 수 없습니다. ' + streamFailureReason(info && info.error) + ' [영상 정보]');
         if ($('npTitle')) $('npTitle').textContent = '재생할 수 없음';
         if ($('watchH')) $('watchH').textContent = '재생할 수 없음';
         if ($('chRow')) $('chRow').style.display = 'none';
@@ -6213,6 +6535,10 @@
       }
       if (relatedTimer) clearTimeout(relatedTimer);
       markPlayingCards();
+      if (firstSuggest && firstSuggest === info.id && currentFeed === 'suggest' && stillReq(listSeq)) {
+        paintPrevButton();
+        return;
+      }
       if (keepList || reqSeq !== listSeq) {
         paintPrevButton();
         return;
@@ -6239,6 +6565,12 @@
       startAt = bootAt;
       pipeLegacy = useLegacy;
       startPipes(bootSrc);
+      // Only the visible first page. Stats and other tabs stay deferred.
+      if (!keepList && list && currentFeed === 'suggest' && stillReq(listSeq) &&
+          !nextNetHold && !nextVidBusy && stillPlay(playSeq) && playing === bootSrc) {
+        firstSuggest = videoIdFromSrc(bootSrc);
+        if (firstSuggest) loadSuggest(firstSuggest, listSeq);
+      }
     }, 0);
   }
 
@@ -6284,7 +6616,7 @@
   }
 
   function refreshRelatedCache(vid, seq, keptY, onDone) {
-    tv.get('/api/youtube/related?id=' + encodeURIComponent(vid) + relatedRequestExtra() + '&limit=' + RELATED_PAGE, function (code, data) {
+    fastList('/api/youtube/related?id=' + encodeURIComponent(vid) + relatedRequestExtra() + '&limit=' + RELATED_PAGE, function (code, data) {
       if (!stillReq(seq) || currentFeed !== 'related') {
         if (onDone) onDone();
         return;
@@ -6350,7 +6682,7 @@
     setFeedSpin(false);
     if ($('relH')) $('relH').textContent = ((watchChannel && watchChannel.name) ? watchChannel.name + ' · ' : '') + '다른 영상 불러오는 중...';
     showRelatedLoading();
-    return tv.get('/api/youtube/related?id=' + encodeURIComponent(vid) + relatedRequestExtra() + '&limit=' + RELATED_PAGE, function (code, data) {
+    return fastList('/api/youtube/related?id=' + encodeURIComponent(vid) + relatedRequestExtra() + '&limit=' + RELATED_PAGE, function (code, data) {
       if (!stillReq(seq) || currentFeed !== 'related') {
         if (onDone) onDone();
         return;
@@ -6400,7 +6732,7 @@
   }
 
   function refreshSuggestCache(vid, seq, keptY, onDone) {
-    tv.get('/api/youtube/suggest?id=' + encodeURIComponent(vid) + '&limit=' + RELATED_PAGE, function (code, data) {
+    fastList('/api/youtube/suggest?id=' + encodeURIComponent(vid) + '&limit=' + RELATED_PAGE, function (code, data) {
       if (!stillReq(seq) || currentFeed !== 'suggest') {
         if (onDone) onDone();
         return;
@@ -6432,7 +6764,7 @@
     showWatchFilters();
     showSubsRail(false);
     ensureSuggestSort();
-    resetPager('suggest');
+    resetPager('suggest', { id: id || suggestTargetId() });
     pager.more = false;
     paintMoreBar();
     var vid = id || '';
@@ -6440,6 +6772,11 @@
     var held = heldSuggest(vid);
     if (held) {
       paintRemembered(held, '추천 영상이 없습니다', { quietStatus: true });
+      if (!opts.refresh && cacheFresh(suggestCacheItem, vid)) {
+        setFeedSpin(false);
+        if (onDone) onDone();
+        return null;
+      }
       var keptY = listScrollY();
       setFeedSpin(true);
       refreshSuggestCache(vid, seq, keptY, onDone);
@@ -6452,7 +6789,7 @@
       if (onDone) onDone();
       return null;
     }
-    return tv.get('/api/youtube/suggest?id=' + encodeURIComponent(vid) + '&limit=' + RELATED_PAGE, function (code, data) {
+    return fastList('/api/youtube/suggest?id=' + encodeURIComponent(vid) + '&limit=' + RELATED_PAGE, function (code, data) {
       if (!stillReq(seq) || currentFeed !== 'suggest') {
         if (onDone) onDone();
         return;
@@ -6609,12 +6946,14 @@
       if (!playing || paused || ended) return;
       if (!(prerolling || !videoStartWall)) return;
       if (stageFrameReady && lastVideoDecodeAt && videoStartWall) return;
+      if (prerollTimer && firstPacketAt && Date.now() - firstPacketAt < 8000) return;
       if (netBytes > 4000) restartDeadVideoStream('restart-force-no-frame');
       else failPreroll();
     }, failWait);
 
     tickTimer = setInterval(function () {
       if (!playing) return;
+      prepareSuccessor();
       if (ended) {
         if (repeatAskOpen) {
           paintSeekBar();
@@ -6642,6 +6981,7 @@
       if (paused) {
         hookNetBytes();
         applyStreamHold();
+        releaseIdleVod();
         paintSeekBar();
         var ahead = packedAhead();
         var remain = remainSec();
@@ -6993,16 +7333,42 @@
     if (document.body && document.body.classList) document.body.classList.remove('watch-loading');
     if ($('npTitle') && $('npTitle').textContent === '불러오는 중...') $('npTitle').textContent = '영상을 재생할 수 없습니다';
     if ($('watchH') && $('watchH').textContent === '불러오는 중...') $('watchH').textContent = '영상을 재생할 수 없습니다';
-    setStatus('영상을 재생할 수 없습니다');
+    setStatus('영상을 재생할 수 없습니다. [시작 대기 시간 초과]');
+  }
+
+  function streamFailureReason(message) {
+    if (/403|Forbidden|401|로그인|인증|봇이 아님/i.test(message)) return '영상 제공처에서 요청을 거절했습니다.';
+    if (/timeout|timed out/i.test(message)) return '영상 응답 시간이 초과됐습니다.';
+    if (/한도/.test(message)) return '동시 재생 한도에 도달했습니다.';
+    if (/format|형식/i.test(message)) return '재생 가능한 형식을 찾지 못했습니다.';
+    return '영상 스트림을 시작하지 못했습니다.';
+  }
+
+  function playbackStage() {
+    if (rebuffering) return '재버퍼링';
+    if (stageFrameReady) return '첫 화면 수신 후';
+    if (netBytes > 0) return '영상 데이터 수신 후';
+    if (player && player.source && player.source.__tvMetaSeen) return '첫 데이터 대기';
+    return '연결 또는 주소 확인';
   }
 
   function failPreroll(msg) {
     if (!prerolling) return;
     clearStartupLoadWatch();
     if ($('loadingCurtain')) $('loadingCurtain').className = 'loading-curtain';
+    // A late info response must not reopen playback after a terminal error.
+    ++playReq;
+    discardReads('/api/media/info?');
     var failedMessage = msg || lastStreamErr;
+    attemptedPlaySrc = playing;
+    attemptedPlayAt = startAt || 0;
+    watchDetailLoading = false;
+    if (failedMessage && !/재생할 수 없|받지 못했습니다/.test(failedMessage)) {
+      failedMessage = '영상을 재생할 수 없습니다. ' + streamFailureReason(failedMessage);
+    }
     prerolling = false;
     if (prerollTimer) { clearTimeout(prerollTimer); prerollTimer = null; }
+    var failedStage = playbackStage();
     var m = failedMessage;
     if (!m) {
       m = startAt > 2
@@ -7011,7 +7377,9 @@
     }
     stop(true);
     blankStage();
-    setStatus(m);
+    if ($('stageLoadingBg')) $('stageLoadingBg').className = 'stage-loading-bg';
+    if (document.body && document.body.classList) document.body.classList.remove('watch-loading');
+    setStatus(m + ' [' + failedStage + ']');
   }
 
   function flushPrerollAudio(out) {
@@ -7583,7 +7951,7 @@
         beginRebuffer();
       }
       var firstFrameWait = startAt > 2 ? 30000 : 8000;
-      if (!lastVideoDecodeAt && Date.now() - prerollAt > firstFrameWait && netBytes > 4000) {
+      if (!lastVideoDecodeAt && firstPacketAt && Date.now() - firstPacketAt > firstFrameWait && netBytes > 4000) {
         restartDeadVideoStream('restart-no-video-first-frame');
         return;
       }
@@ -7602,6 +7970,9 @@
         var need = isLive ? 0.8 : (startAt > 2 || rebuffering ? SEEK_AUDIO_PREROLL_SEC : PREROLL_SEC);
         if (!startupHold) {
           var n = 0;
+          // Only shorten the initial buffer when data is arriving well above playback speed.
+          if (!isLive && !rebuffering && startAt <= 2 && firstPacketAt &&
+              Date.now() - firstPacketAt < 1200 && netBytes >= 384 * 1024) need = 1.5;
           while (this.audio && pendingAudioSec(this.audioOut) < need && n < 24) {
             n++;
             if (!this.audio.decode()) break;
@@ -7622,10 +7993,17 @@
           return;
         }
         var readyA = pendingAudioSec(this.audioOut);
-        var waited = prerollAt ? (Date.now() - prerollAt) : 0;
+        // The connection budget belongs to launchPlayer. Decoder time begins with TS data.
+        var decodeAt = rebuffering ? prerollAt : firstPacketAt;
+        var waited = decodeAt ? (Date.now() - decodeAt) : 0;
         var readyV = this.video && (rebuffering
           ? rebufferVideoDecodeAt >= prerollAt
           : (stageFrameReady && lastVideoDecodeAt >= prerollAt));
+        // Use actual decoded audio time to qualify a fast start, even at low bitrate.
+        if (readyV && !isLive && !rebuffering && startAt <= 2 && firstPacketAt &&
+            waited >= 0 && waited <= 650 && readyA >= 1.25 && netBytes >= 96 * 1024) {
+          need = 1.25;
+        }
         var fallbackWait = rebuffering ? 8000 : 6000;
         var ready = (readyA >= need && readyV) || (waited > fallbackWait && readyV && readyA >= 1);
         if (ready && paused) {
@@ -7685,12 +8063,14 @@
   }
 
   function launchPlayer(wsUrl) {
+    if(tvClock)tvClock.launch();
     var gen = ++streamGen;
     if (player) { try { player.destroy(); } catch (e) {} player = null; }
     fpsCount = 0;
     lastFps = Date.now();
     videoStartWall = 0;
     netBytes = 0;
+    firstPacketAt = 0;
     lastNetGrowthAt = Date.now();
     pauseNet0 = -1;
     audioMediaCursor = 0;
@@ -7727,12 +8107,20 @@
     adaptivePressureSince = 0;
     adaptivePressureSampleAt = 0;
     if (prerollTimer) clearTimeout(prerollTimer);
-    var waitMs = 25000;
+    var waitMs = 48000;
     if (startAt > 2) waitMs += Math.min(120000, Math.floor(startAt) * 500);
-    prerollTimer = setTimeout(function () {
+    prerollTimer = setTimeout(function checkPrerollDeadline() {
       prerollTimer = null;
-      if (!prerolling || !playing || paused || ended) return;
-      if (stageFrameReady && lastVideoDecodeAt) return;
+      if (gen !== streamGen || !prerolling || !playing || paused || ended) return;
+      var grace = firstPacketAt ? 8000 - (Date.now() - firstPacketAt) : 0;
+      if (grace > 0) {
+        prerollTimer = setTimeout(checkPrerollDeadline, grace);
+        return;
+      }
+      if (stageFrameReady && lastVideoDecodeAt) {
+        failPreroll('재생할 수 없습니다. 오디오 준비 시간이 초과됐습니다.');
+        return;
+      }
       if (netBytes > 4000) restartDeadVideoStream('restart-preroll-no-frame');
       else failPreroll();
     }, waitMs);
@@ -7797,6 +8185,7 @@
     startupPauseHeld = false;
     if (videoStartWall) return;
     videoStartWall = Date.now();
+    if(tvClock)tvClock.mark('start');
     fitStage();
     if (overlayOpen()) armChromeTimer();
     debugPlayback('first-video-frame', {
@@ -7809,6 +8198,7 @@
   }
 
   function noteVideoFrame() {
+    if(tvClock && !stageFrameReady)tvClock.mark('frame');
     if (player && player.video) syncVideoAspect(player.video.width, player.video.height);
     var decodeNow = Date.now();
     if (lastVideoDecodeAt) lastFrameInterval = decodeNow - lastVideoDecodeAt;
@@ -8229,11 +8619,56 @@
     if (!src.onMessage) return;
     var orig = src.onMessage.bind(src);
     src.__hookGen = gen;
+    // A terminal first-byte refusal invalidates the server's URL. A new
+    // socket asks for a fresh lookup, without reloading the page or title.
+    function retryInitialSource(message) {
+      if (message !== '영상을 재생할 수 없습니다. 영상 제공처가 요청을 거절했습니다 (403).' ||
+          !src.__tvMetaSeen || src.__serverRetried || (streamRetry && !src.__firstRetry) || !playing ||
+          paused || isLive || ended || rebuffering || stageFrameReady || netBytes ||
+          startAt > 2 || nextNetHold || !prerolling) return false;
+      var selected = playing, seq = playReq;
+      var delays = [650, 1300, 2600];
+      var budget = src.__firstRetry || { count: 0, until: Date.now() + 12000 };
+      var delay = delays[budget.count];
+      if (budget.count >= delays.length || Date.now() + delay >= budget.until) return false;
+      if (!src.__firstRetry) {
+        src.__firstRetry = budget;
+        setTimeout(function () {
+          if (playing === selected && seq === playReq && player && player.source &&
+              player.source.__firstRetry === budget && prerolling && !netBytes &&
+              !stageFrameReady && !paused && !ended)
+            failPreroll('영상을 재생할 수 없습니다. 재시도 응답 시간이 초과됐습니다.');
+        }, 12000);
+      }
+      src.__retryPending = true;
+      streamRetry = 1;
+      budget.count++;
+      setStatus('영상 주소를 다시 확인하는 중 (' + budget.count + '/3)');
+      if (tvClock) tvClock.reconnect();
+      setTimeout(function () {
+        if (gen !== streamGen || !player || player.source !== src || playing !== selected ||
+            seq !== playReq || !prerolling || ended || netBytes || stageFrameReady) return;
+        if (paused || nextNetHold || Date.now() >= budget.until) { failPreroll(message); return; }
+        launchPlayer(wsUrlFor(selected, startAt, false));
+        if (player && player.source && playing === selected && seq === playReq)
+          player.source.__firstRetry = budget;
+      }, delay);
+      return true;
+    }
     src.__onMsg = function (ev) {
       if (gen !== streamGen || !player || player.source !== src) return;
       if (ev && typeof ev.data === 'string') {
         try {
           var msg = JSON.parse(ev.data);
+          if (src.__retryPending) return;
+          if (msg && msg.type === 'meta') {src.__tvMetaSeen=true;
+            if (!durationSource || durationSource !== playing || !duration) {
+              if (Number(msg.duration) > 0) { duration = Number(msg.duration); durationSource = playing; }
+              isLive = !!msg.isLive;
+            }
+            if (watchDetailLoading && msg.title && $('npTitle')) $('npTitle').textContent = msg.title;
+            updateStageLoader('');
+            if(tvClock){tvClock.source(msg.lookup);tvClock.mark('meta');}}
           if (msg && msg.type === 'stream-debug' && playbackDebug) {
             debugPlayback('stream-source', msg);
           }
@@ -8268,10 +8703,17 @@
           }
           if (msg && (msg.type === 'error' || msg.type === 'status') && msg.message) {
             var sm = String(msg.message).replace(/\s+/g, ' ').trim();
+            if (msg.type === 'status' && /저장된 재생 주소를 갱신|다시 연결|다시 받는/.test(sm)) src.__serverRetried = true;
+            if (tvClock && msg.type === 'status' && /다시 연결|다시 받는|다시 준비/.test(sm)) tvClock.reconnect();
             if (/회원\s*전용|회원전용/.test(sm)) {
               lastStreamErr = sm.slice(0, 240);
               var memberId = videoIdFromSrc(playing);
               showMembersWatch(playing, membersHintFor(memberId) || { id: memberId }, { keepList: true, keepSeq: true });
+              return;
+            }
+            if (msg.type === 'error' && prerolling && !/지정한 위치의 영상/.test(sm)) {
+              if (retryInitialSource(sm)) return;
+              failPreroll(sm);
               return;
             }
             if (/ERROR:|Forbidden|403|unable to|format is not available|페이지를 새로고침|봇이 아님|지정한 위치의 영상/i.test(sm)) {
@@ -8300,7 +8742,10 @@
       }
       try {
         if (ev && ev.data && ev.data.byteLength) {
+          if (!netBytes) {firstPacketAt = Date.now(); if(tvClock)tvClock.mark('data');}
+          var firstChunk = !netBytes;
           netBytes += ev.data.byteLength;
+          if (firstChunk) updateStageLoader('');
           lastNetGrowthAt = Date.now();
         }
       } catch (e) {}
@@ -8311,7 +8756,7 @@
     if (src.socket) src.socket.onmessage = src.__onMsg;
     var origClose = src.__origClose || (src.onClose ? src.onClose.bind(src) : null);
     src.__origClose = origClose;
-    src.__onClose = function () {
+    src.__onClose = function (event) {
       if (src.__closedOnce) return;
       src.__closedOnce = true;
       if (gen !== streamGen) return;
@@ -8326,6 +8771,19 @@
       if (origClose) {
         try { origClose(); } catch (eC) {}
       }
+      if (src.__idleSocket && src.__idleSocket === src.socket) return;
+      if (event && event.code === 4001 && event.reason === 'replaced') {
+        attemptedPlaySrc = playing;
+        attemptedPlayAt = videoStartWall ? currentPos() : startAt;
+        beginPlay();
+        clearStartupLoadWatch();
+        watchDetailLoading = false;
+        stop(true);
+        blankStage();
+        setStatus('다른 영상 재생으로 중지되었습니다. 다시 재생하려면 눌러 주세요.');
+        return;
+      }
+      if (src.__retryPending) return;
       if (prerolling && playing && !ended && !paused) {
         if (netBytes >= 4000) {
           if (!recoveringStream && !isLive && duration > 0 && tailCoversTitle()) {
@@ -8342,7 +8800,11 @@
           streamRetry += 1;
           setTimeout(function () {
             if (gen !== streamGen) return;
-            if (playing && prerolling && !ended) launchPlayer(wsUrlFor(playing, startAt, startAt > 2));
+            if (playing && prerolling && !ended) {
+              // No meta means the socket never confirmed a source. Preserve
+              // the parallel lookup's cache on this one transport retry.
+              launchPlayer(wsUrlFor(playing, startAt, startAt > 2 && !!src.__tvMetaSeen));
+            }
           }, 350);
           return;
         }
@@ -8387,7 +8849,7 @@
 
   function bufferCoversSeek(target) {
     if (!player || !player.video || !player.audio || !player.audioOut) return false;
-    if (!playing || isLive || ended || streamEnded) return false;
+    if (!playing || isLive || ended || (streamEnded && !tailCoversTitle())) return false;
     if (prerolling || rebuffering || recoveringStream || soundResyncing || needStreamRestart) return false;
     if (!videoStartWall && !stageFrameReady) return false;
     if (videoFail >= 4) return false;
@@ -8400,13 +8862,12 @@
     var heard = streamHeardRel();
     if (!isFinite(vt)) return false;
     if (Math.abs(vt - heard) > 0.55) return false;
-    var decoded = player.audio.currentTime;
+    var decoded = (isFinite(player.audio.decodedTime) ? player.audio.decodedTime : player.audio.currentTime);
     if (!isFinite(decoded)) return false;
     if (!paused && Math.abs(decoded - audioMediaCursor) > 1.5) return false;
     var targetRel = target - startAt;
     if (!(targetRel > vt + 0.05)) return false;
-    var frames = Math.ceil((targetRel - vt) * (fps || 24));
-    if (frames > 360) return false;
+    if ((targetRel - vt) * (fps || 24) > 360 && !player.video.bits) return false;
     return true;
   }
 
@@ -8565,6 +9026,46 @@
     paintPlayButton();
   }
 
+  // MPEG-1 with no B frames. Count complete picture headers and restart at
+  // the nearest preceding intra frame, retaining the same decoder clocks.
+  function bufferedIntra(v, target) {
+    var bits = v.bits, rate = v.frameRate;
+    if (!bits || !bits.bytes || v.collectTimestamps || !v.advanceDecodedTime ||
+        !v.hasSequenceHeader || !(rate >= 20 && rate <= 31)) return null;
+    var count = Math.ceil((target - 0.04 - v.currentTime) * rate - 1e-7);
+    if (count < 3) return null;
+    var bytes = bits.bytes, end = bits.byteLength, best = null, frames = 0;
+    for (var i = Math.ceil(bits.index / 8); i + 6 <= end; i++) {
+      if (bytes[i] || bytes[i+1] || bytes[i+2] !== 1 || bytes[i+3] !== 0) continue;
+      var type = (bytes[i+5] >> 3) & 7;
+      if (type !== 1 && type !== 2) return null;
+      if (frames >= count) return best;
+      if (type === 1 && frames) best = { index: i * 8, seconds: frames / rate };
+      frames++;
+      i += 5;
+    }
+    return null;
+  }
+
+  // The server encodes MPEG-1 Layer II at 192 kbit/s and 44.1 kHz.
+  // Validate frame boundaries and keep two preceding frames for synthesis.
+  function bufferedAudioSkip(a, target) {
+    var b = a.bits, dt = 1152 / 44100;
+    if (!b || !b.bytes || b.index % 8 || !a.advanceDecodedTime ||
+        a.collectTimestamps || a.sampleRate !== 44100 || !isFinite(a.decodedTime)) return;
+    var count = Math.floor((target - a.decodedTime) / dt) - 2;
+    if (count <= 0 || count > 2400) return;
+    var pos = b.index / 8, data = b.bytes;
+    for (var n = 0; n <= count; n++) {
+      if (pos + 4 > b.byteLength || data[pos] !== 255 || data[pos+1] !== 253 ||
+          (data[pos+2] & 252) !== 160) return;
+      if (n < count) pos += 626 + ((data[pos+2] >> 1) & 1);
+    }
+    b.index = pos * 8;
+    a.advanceDecodedTime(count * dt);
+    audioMediaCursor += count * dt;
+  }
+
   function seekInsideBuffer(target) {
     if (!bufferCoversSeek(target)) {
       debugPlayback('buffer-seek-skip', {
@@ -8579,18 +9080,21 @@
     }
     var out = player.audioOut;
     var targetRel = target - startAt;
-    var decoded = player.audio.currentTime;
+    var decoded = (isFinite(player.audio.decodedTime) ? player.audio.decodedTime : player.audio.currentTime);
     var wasPaused = !!paused;
+    var intra = bufferedIntra(player.video, targetRel);
+    if (!intra && (targetRel - player.video.currentTime) * (fps || 24) > 360) return false;
     var harvested = harvestScheduledAudio(out, !wasPaused);
     var kept = trimChunks(harvested, targetRel);
     if (targetRel > decoded - 0.02) {
+      bufferedAudioSkip(player.audio, targetRel);
       out._capture = [];
       var guard = 0;
       var t0 = Date.now();
       var audioOk = false;
       while (guard < 500 && Date.now() - t0 < 90) {
-        var at = player.audio.currentTime;
-        if (isFinite(at) && at >= targetRel - 0.03) { audioOk = true; break; }
+        var at = (isFinite(player.audio.decodedTime) ? player.audio.decodedTime : player.audio.currentTime);
+        if (isFinite(at) && at >= targetRel) { audioOk = true; break; }
         if (!player.audio.decode()) break;
         guard++;
       }
@@ -8605,13 +9109,22 @@
       if (expect > 0.45 && chunksSpan(kept) + 0.35 < expect) return false;
     }
     if (kept.length && !chunksContinuous(kept, targetRel)) return false;
+    if (intra) {
+      player.video.bits.index = intra.index;
+      player.video.advanceDecodedTime(intra.seconds);
+    }
     var v0 = Date.now();
     var videoOk = false;
     var vg = 0;
     while (vg < 400 && Date.now() - v0 < 140) {
       var vt = player.video.currentTime;
       if (isFinite(vt) && vt >= targetRel - 0.04) { videoOk = true; break; }
-      if (!player.video.decode()) break;
+      var bits = player.video.bits;
+      var before = bits && bits.index;
+      if (!player.video.decode()) {
+        // The bundled decoder returns false after consuming a GOP or sequence header.
+        if (!bits || bits.index <= before || bits.index >= bits.byteLength * 8) break;
+      }
       vg++;
     }
     if (!videoOk) return false;
@@ -8622,6 +9135,7 @@
   }
 
   function seekTo(sec) {
+    if (qualityPrep) cancelQualityPrep();
     if (!playing) return;
     if (durationSource !== playing || !(duration > 0)) {
       debugPlayback('seek-ignored-metadata-pending', {
@@ -8684,7 +9198,7 @@
       setStatus(t > 1 ? '지정한 위치로 이동 중...' : '불러오는 중');
       markManualPlaybackRestart(false);
       playUrl(playing, t, o);
-    }, 120);
+    }, bufferCoversSeek(sec) ? 16 : 120);
   }
 
   function skipSeconds(delta) {
@@ -9223,6 +9737,13 @@
     fitStage();
   }
 
+  // Keep the same poster rectangle through metadata and first-frame decode.
+  function stageAspect() {
+    var poster = $('stageLoadingBg');
+    if (poster && poster.getAttribute('data-poster') === '1') return 16 / 9;
+    return videoAr > 0.1 ? videoAr : (16 / 9);
+  }
+
   function applyInlineAr() {
     if (fsOn) return;
     if (!stage || !stage.parentNode) return;
@@ -9234,7 +9755,7 @@
     wrap.style.bottom = '';
     wrap.style.height = '0';
     wrap.style.transform = '';
-    var ar = videoAr > 0.1 ? videoAr : (16 / 9);
+    var ar = stageAspect();
     var bleed = document.documentElement && document.documentElement.classList.contains('watch-doc');
     if (bleed) {
       wrap.style.width = '100vw';
@@ -9258,7 +9779,7 @@
     }
     var vw = window.innerWidth || 1280;
     var vh = window.innerHeight || 720;
-    var ar = videoAr > 0.1 ? videoAr : (16 / 9);
+    var ar = stageAspect();
     var w, h;
     if (vw / vh > ar) {
       h = vh;
@@ -9481,7 +10002,24 @@
     return top;
   }
 
+  var openingTimer = 0;
+  function clearOpening() {
+    clearTimeout(openingTimer);
+    document.documentElement.classList.remove('tv-opening');
+  }
+  if (!stage) {
+    window.addEventListener('pagehide', clearOpening);
+    window.addEventListener('pageshow', clearOpening);
+  }
+  function showOpening() {
+    clearTimeout(openingTimer);
+    document.documentElement.classList.add('tv-opening');
+    openingTimer = setTimeout(clearOpening, 10000);
+  }
+
   function goWatch(id, url, opts) {
+    if (!stage && (id || url)) showOpening();
+    if(tvClock)tvClock.select();
     opts = opts || {};
     if (!stage) dropPageLoads();
     if (!(opts.start > 2) && id) {
@@ -9561,6 +10099,13 @@
         else sessionStorage.removeItem('tv_feed_layer');
       } catch (eLayerKeep) {}
       stashWatchStart(id, opts.start || 0);
+      // Start only on an explicit selection. The watch page shares the same in-flight lookup.
+      if (window.fetch && !opts.members && /^[A-Za-z0-9_-]{11}$/.test(id || '') && !opts.auto) {
+        try {
+          var infoUrl = tv.url('/api/media/info?url=' + encodeURIComponent('https://www.youtube.com/watch?v=' + id) + '&quality=360');
+          window.fetch(infoUrl,{credentials:'same-origin',keepalive:true}).catch(function () {});
+        } catch (_) {}
+      }
       location.href = nextUrl;
       return;
     }
@@ -9573,7 +10118,7 @@
       return;
     }
     if (keepList) markPlayingCards(id);
-    openWatchAt(id, url, keepList, destSub, opts.start || 0);
+    openWatchAt(id, url, keepList, destSub, opts.start || 0, opts.duration);
   }
 
   function cancelWatchSourceOpen() {
@@ -9629,15 +10174,15 @@
     setTimeout(function () { if (!fsOn) scrollWatchTop(); }, 80);
   }
 
-  function openWatchAt(id, url, keepList, destSub, start) {
+  function openWatchAt(id, url, keepList, destSub, start, knownDuration) {
+    pinWatchTop();
     if (!(start > 2) && id) {
-      var opened = resumeFor(id, 0);
+      var opened = resumeFor(id, knownDuration || 0);
       if (opened.at) start = opened.at;
     }
     playUrl(id ? ('https://www.youtube.com/watch?v=' + id) : url, start || 0, { keepList: !!keepList });
     if (destSub && !keepList) openWatchSourceChannel();
     paintPrevButton();
-    pinWatchTop();
     // Fade from the new picture. The previous video's clock would hide the
     // controls before this one has a frame.
     videoStartWall = 0;
@@ -10748,10 +11293,81 @@
       };
     }
   }
-  bindToggleBtns('.qbtn', 'qbtn', function (el) {
-    quality = parseInt(el.getAttribute('data-q'), 10) || 360;
+  var qualityPrep = null, qualityNoticeTimer = null;
+  function qualityNotice(text, dismiss) {
+    var notice = $('qualityNotice');
+    if (!notice) return;
+    clearTimeout(qualityNoticeTimer);
+    notice.textContent = text;
+    notice.hidden = !text;
+    if (dismiss) qualityNoticeTimer = setTimeout(function () { qualityNotice(''); }, 4200);
+  }
+  function cancelQualityPrep() {
+    var job = qualityPrep;
+    if (!job) return;
+    qualityPrep = null;
+    clearTimeout(job.timer);
+    qualityNotice('');
+    paintQualityButtons();
+    job.button.removeAttribute('aria-busy');
+    forgetLive(job.x);
+  }
+
+  function chooseQuality(button) {
+    var target = parseInt(button.getAttribute('data-q'), 10) || 360;
     if (autoQuality) setAutoQualityPreference(false, 'manual-quality');
-  });
+    if (qualityPrep && qualityPrep.target === target) return;
+    cancelQualityPrep();
+    if (target === quality) { paintQualityButtons(); return; }
+    var src = playing;
+    function commit(info) {
+      var at = src ? currentPos() : 0;
+      quality = target;
+      paintQualityButtons();
+      if (!src) return;
+      markManualPlaybackRestart(true);
+      playUrl(src, at, { keepPaused: paused, keepList: true, skipInfo: !!info });
+      if (info && info.width > 0 && info.height > 0) {
+        videoAr = info.aspect > 0.1 ? info.aspect : info.width / info.height;
+        stage.width = info.width;
+        stage.height = info.height;
+        fitStage();
+      }
+    }
+    if (!src || !player || !stageFrameReady || ended || isLive ||
+        durationSource !== src || !(duration > 0) || nextNetHold) {
+      commit(null);
+      return;
+    }
+    // Keep the current decoder running while the server resolves the selected quality.
+    var job = qualityPrep = { target: target, button: button };
+    var owner = player, seq = playReq, gen = streamGen;
+    paintQualityButtons();
+    qualityNotice('');
+    button.setAttribute('aria-busy', 'true');
+    function finish(code, info) {
+      if (qualityPrep !== job) return;
+      cancelQualityPrep();
+      if (owner !== player || seq !== playReq || gen !== streamGen || playing !== src ||
+          ended || nextNetHold || autoQuality || isLive) return;
+      if (code !== 200 || !info || !info.ok || info.isLive) {
+        var why = code === 0 ? '응답 지연 또는 연결 오류' :
+          (code === 403 || /\b403\b/.test(String(info && info.error))) ? '요청 거절 (403)' : '주소 조회 실패';
+        qualityNotice(target + 'p ' + why + ' · ' + quality + 'p 유지', true);
+        return;
+      }
+      commit(info);
+    }
+    job.timer = setTimeout(function () { finish(0); }, 25000);
+    job.x = tv.get('/api/media/info?url=' + encodeURIComponent(src) + '&quality=' + target, finish, true);
+  }
+  function bindManualQuality() {
+    var buttons = document.querySelectorAll('.qbtn');
+    for (var i = 0; i < buttons.length; i++) {
+      buttons[i].onclick = function () { chooseQuality(this); };
+    }
+  }
+  bindManualQuality();
   bindToggleBtns('.fbtn', 'fbtn', function (el) {
     fps = parseInt(el.getAttribute('data-fps'), 10) === 30 ? 30 : 24;
   });
@@ -10846,7 +11462,7 @@
     var stayFs = !!fsOn;
     releaseFeedLayer();
     rememberWatchPreview(el);
-    var watchOpts = null;
+    var watchOpts = { duration: parseFloat(el.getAttribute('data-dur')) || 0 };
     if (el.getAttribute('data-members') === '1') {
       var av = el.querySelector('.yt-card-av');
       watchOpts = {
@@ -10861,12 +11477,10 @@
       };
     }
     if (stayFs) {
-      if (!watchOpts) watchOpts = {};
       watchOpts.keepFs = true;
     }
     var resumeAt = resumeFor(el.getAttribute('data-id'), el.getAttribute('data-dur'), el.getAttribute('data-pos')).at;
     if (resumeAt) {
-      if (!watchOpts) watchOpts = {};
       watchOpts.start = resumeAt;
     }
     if (currentFeed !== 'search') clearSearchBox();
@@ -11095,17 +11709,12 @@
     openChannel(id, { keepSeq: true });
   }
 
-  // Suggest results belong to the video that finished loading. Until then the
-  // previous watchItem id is still the video being replaced.
   function suggestTargetId() {
-    if (watchDetailLoading || pipePending) return '';
-    if ($('watchH') && $('watchH').textContent === '재생할 수 없음') return '';
-    if (!watchItem || !watchItem.id) return '';
-    if (watchItem.members) return watchItem.id;
-    if (!playing || !player || prerolling || !stagePrerollReady) return '';
-    var playingId = videoIdFromSrc(playing);
-    if (playingId && watchItem.id !== playingId) return '';
-    return watchItem.id;
+    var id = videoIdFromSrc(playing);
+    if (id) return id;
+    if (watchDetailLoading || pipePending || !watchItem || !watchItem.id) return '';
+    if (watchItem.members || (playing && player && sameWatch(playing) && watchItem.url === playing)) return watchItem.id;
+    return '';
   }
 
   function pumpSuggestHold() {
@@ -11154,7 +11763,7 @@
     }
     suggestHoldSeq = 0;
     suggestHoldForce = false;
-    loadSuggest(id, seq, null, { refresh: true });
+    loadSuggest(id, seq, null, { refresh: !!opts.fresh });
   }
 
   function openWatchSuggestTab() {
@@ -11214,7 +11823,7 @@
     var cached = subVideoCache[id];
     if (!cached || !cached.ok || cached.detailed) return;
     if (currentFeed !== 'related' || relatedShareId !== id) return;
-    if (subStatsInflightId === id) return;
+    if (subStatsInflightId === id || (subVideoCache[id] && subVideoCache[id].detailed)) return;
     if (pendingSubStats && pendingSubStats.id === id && stillReq(pendingSubStats.seq)) return;
     var seq = (relatedShareSeq && stillReq(relatedShareSeq)) ? relatedShareSeq : reqSeq;
     refreshSubStats(id, seq);
@@ -11267,7 +11876,7 @@
       showRelatedLoading();
     }
     subPriority++;
-    tv.get('/api/subscriptions/channel?id=' + encodeURIComponent(id) + '&limit=16', function (code, data) {
+    fastList('/api/subscriptions/channel?id=' + encodeURIComponent(id) + '&limit=16', function (code, data) {
       if (subPriority > 0) subPriority--;
       if (!stillReq(seq) || currentFeed !== 'related' || relatedShareId !== id) return;
       setFeedSpin(false);
@@ -11452,13 +12061,15 @@
     setInterval(function () { saveWatchPosition(false); }, 10000);
     window.addEventListener('pagehide', function () { saveWatchPosition(true, true); });
   }
-  tv.ensurePin(function () {
+  tv.ensurePin(function (authenticated) {
     loadWatchPosCache();
-    tv.get('/api/auth/status', function (c, d) {
-      signedIn = !!(d && d.authed);
+    function ready(ok) {
+      signedIn = ok;
       paintLogoutLabel();
       if (signedIn) loadAutoplayPref();
-    });
+    }
+    if (authenticated === true) ready(true);
+    else tv.get('/api/auth/status', function (c,d) { ready(!!(d && d.authed)); });
     loadServerHistory();
     loadFavMap();
     loadSubMap(function () {

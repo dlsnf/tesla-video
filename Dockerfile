@@ -1,14 +1,16 @@
-FROM node:20-bookworm-slim
+FROM node:24-bookworm-slim
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
     ffmpeg \
     procps \
     python3 \
-    python3-pip \
+    python3-venv \
     ca-certificates \
     curl \
-  && pip3 install --no-cache-dir --break-system-packages -U yt-dlp \
+  && python3 -m venv /opt/media-tools \
+  && /opt/media-tools/bin/pip install --no-cache-dir "yt-dlp[default]==2026.12.12" \
+  && ln -s /opt/media-tools/bin/yt-dlp /usr/local/bin/yt-dlp \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

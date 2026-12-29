@@ -3,19 +3,31 @@
 const https = require('https');
 const http = require('http');
 const config = require('./config');
-const { run, currentSignal, abortedError } = require('./proc');
+const { run, currentSignal, abortedError, requestContext } = require('./proc');
 
 const resolveCache = new Map();
 const searchCache = new Map();
 const commentCache = new Map();
 const RESOLVE_TTL = 5 * 60 * 1000;
+function sourceTTL(info,now){
+  if(info.type!=='youtube' || info.isLive)return RESOLVE_TTL;
+  let ttl=30*60*1000;
+  for(const address of [info.videoUrl,info.audioUrl]){
+    try{
+      const expiry=Number(new URL(address).searchParams.get('expire'));
+      if(!Number.isFinite(expiry) || expiry<=0)ttl=Math.min(ttl,RESOLVE_TTL);
+      else ttl=Math.min(ttl,expiry*1000-now-300000);
+    }catch(_){ttl=Math.min(ttl,RESOLVE_TTL);}
+  }
+  return Math.max(0,ttl);
+}
 const SEARCH_TTL = 8 * 60 * 1000;
 const inflight = new Map();
 
 setInterval(function () {
   const now = Date.now();
   resolveCache.forEach(function (entry, key) {
-    if (!entry || now - entry.ts > RESOLVE_TTL) resolveCache.delete(key);
+    if (!entry || now >= entry.until) resolveCache.delete(key);
   });
   searchCache.forEach(function (entry, key) {
     if (!entry || now - entry.ts > SEARCH_TTL) searchCache.delete(key);
@@ -236,6 +248,13 @@ function pickDumpUrls(data) {
     return (list || []).filter(function (f) { return f && f.url; });
   };
   var req = withUrl(data.requested_formats);
+  // A combined selection can be returned at the top level or under requested_downloads.
+  // Copy it before stripBrokenFormats deletes the top-level URL.
+  if (!req.length && data.url && data.vcodec !== 'none' && data.acodec !== 'none') {
+    const selected = {url:data.url, http_headers:data.http_headers, width:data.width, height:data.height};
+    return {video:selected, audio:selected};
+  }
+  if (!req.length) req = withUrl(data.requested_downloads);
   if (!req.length && Array.isArray(data.formats)) req = withUrl(data.formats);
   var progressive = req.filter(isBrokenItag);
   var adaptive = req.filter(function (f) { return !isBrokenItag(f); });
@@ -334,7 +353,7 @@ function bitrateForQuality(quality, low) {
 function cacheGet(map, key, ttl) {
   const hit = map.get(key);
   if (!hit) return null;
-  if (Date.now() - hit.ts > ttl) {
+  if (map===resolveCache ? Date.now()>=hit.until : Date.now() - hit.ts > ttl) {
     map.delete(key);
     return null;
   }
@@ -342,10 +361,21 @@ function cacheGet(map, key, ttl) {
 }
 
 function cacheSet(map, key, value) {
-  map.set(key, { ts: Date.now(), value: value });
+  const cap = map === resolveCache ? 48 : map === commentCache ? 48 : 640;
+  if (!map.has(key) && map.size >= cap) map.delete(map.keys().next().value);
+  const ts=Date.now();
+  map.set(key, {ts,value,until:map===resolveCache ? ts+sourceTTL(value,ts) : undefined});
 }
 
-function invalidateSource(id) {
+function invalidateSource(id, rejected) {
+  // A previous encoder can fail after another socket refreshed this entry.
+  if (rejected && rejected.type === 'youtube' && rejected.quality && rejected.videoUrl) {
+    const key = 'youtube|' + id + '|' + rejected.quality;
+    const current = resolveCache.get(key);
+    if (current && current.value.videoUrl === rejected.videoUrl &&
+        current.value.audioUrl === rejected.audioUrl) resolveCache.delete(key);
+    return;
+  }
   var needle = '|' + String(id || '') + '|';
   resolveCache.forEach(function (_v, k) {
     if (String(k).indexOf(needle) >= 0) resolveCache.delete(k);
@@ -365,33 +395,60 @@ function once(key, fn) {
   return p;
 }
 
-async function resolveSource(input, quality) {
+async function resolveSource(input, quality, background, observe) {
   const classified = classify(input);
   if (!classified) throw new Error('재생할 주소를 확인할 수 없습니다');
   if (classified.type === 'test') return testInfo(quality);
 
   const q = parseInt(quality, 10) || 480;
   const key = classified.type + '|' + classified.id + '|' + q;
+  if(!background)require('./resolver').prioritize(key);
   const cached = cacheGet(resolveCache, key, RESOLVE_TTL);
   // Older cache entries were created before the requested source height was
   // recorded and may pin a new playback to a 360p direct URL. Refresh once.
   // Entries from before comment counts were stored are refreshed the same way.
-  if (cached && cached.sourceHeight != null && Object.prototype.hasOwnProperty.call(cached, 'comments')) return cached;
+  if (cached && cached.sourceHeight != null && Object.prototype.hasOwnProperty.call(cached, 'comments')) {
+    if(observe)observe('hit',Math.max(0,Date.now()-resolveCache.get(key).ts));
+    return cached;
+  }
   if (cached) resolveCache.delete(key);
 
   // /api/media/info and the playback socket ask for the same URLs together.
   // Share one yt-dlp run instead of starting a second one.
+  if(observe)observe(inflight.has('resolve|'+key)?'join':'new');
   return once('resolve|' + key, function () {
+    // A closed info request must not cancel a shared WebSocket resolution.
+    if (classified.type === 'youtube') return requestContext.run({}, () => resolveSourceFresh(classified, q, key,background));
     return resolveSourceFresh(classified, q, key);
   });
 }
 
-async function resolveSourceFresh(classified, q, key) {
+async function resolveSourceFresh(classified, q, key,background) {
   const format = formatForQuality(q);
   const printFmt = '%(id)s|||%(title)s|||%(duration)s|||%(is_live)s|||%(uploader)s|||%(thumbnail)s|||%(width)s|||%(height)s|||%(channel_id)s|||%(channel)s|||%(uploader_avatar_url)s|||%(timestamp)s|||%(view_count)s|||%(upload_date)s|||%(comment_count)s';
   let dumpJson = null;
   let dump = null;
-  const candidateFormats = youtubeFormatCandidatesForQuality(q);
+  if (classified.type === 'youtube') {
+    // Resolve all quality preferences in one process. Do not restart extraction per format.
+    const h = heightForQuality(q);
+    const selector = 'bv[height<=' + h + ']+ba/b[height<=' + h + ']/bv+ba/b';
+    const result = await require('./resolver').resolve([
+      '--ignore-config', '--no-playlist', '--simulate', '--js-runtimes', 'node:' + process.execPath,
+      '--socket-timeout', '8', '--retries', '1', '--extractor-retries', '0',
+      '-f', selector, '-J', classified.pageUrl
+    ],background ? key : null).catch(function (err) {
+      if (err.aborted) throw err;
+      if (isMembersOnly(null, err)) throw new Error('회원전용 영상입니다');
+      if (/timeout|timed out/i.test(err.message)) throw new Error('영상 주소 확인 timeout');
+      if (/403|forbidden/i.test(err.message)) throw new Error('영상 요청 거절 403');
+      throw new Error('영상을 재생할 수 없습니다. 영상 주소 확인 실패');
+    });
+    const parsed = parseJsonBlob(result.stdout);
+    dump = pickDumpUrls(parsed);
+    if (!dump || !dump.video || !dump.video.url) throw new Error('영상을 재생할 수 없습니다. 영상 형식 확인 실패');
+    dumpJson = stripBrokenFormats(parsed);
+  }
+  const candidateFormats = dump ? [] : youtubeFormatCandidatesForQuality(q);
   let lastMetaError = null;
   for (let i = 0; i < candidateFormats.length; i++) {
     try {
@@ -462,7 +519,7 @@ async function resolveSourceFresh(classified, q, key) {
       aspect: sized.aspect,
       scale: sized.scale,
       bitrate: bitrateForQuality(q),
-      dumpJson: dumpJson,
+
     };
   } else {
     let result;
@@ -518,7 +575,7 @@ async function resolveSourceFresh(classified, q, key) {
     };
   }
 
-  if (dumpJson) info.dumpJson = dumpJson;
+
   cacheSet(resolveCache, key, info);
   return info;
 }
@@ -801,11 +858,13 @@ function httpsJson(hostname, path, body, timeoutMs, maxBytes) {
       return;
     }
     const payload = body ? JSON.stringify(body) : '';
-    const cap = maxBytes || 900000;
+    const cap = maxBytes || 3000000;
+    let deadline;
     let settled = false;
     function finish(err, value) {
       if (settled) return;
       settled = true;
+      clearTimeout(deadline);
       if (signal) signal.removeEventListener('abort', onAbort);
       if (err) reject(err);
       else resolve(value);
@@ -823,7 +882,7 @@ function httpsJson(hostname, path, body, timeoutMs, maxBytes) {
         'Accept-Language': 'ko-KR,ko;q=0.9',
         'Accept': 'application/json',
         'Content-Type': 'application/json',
-        'Accept-Encoding': 'identity',
+        'Accept-Encoding': 'gzip',
         'Origin': 'https://www.youtube.com',
         'Referer': 'https://www.youtube.com/',
         'Content-Length': Buffer.byteLength(payload),
@@ -831,18 +890,25 @@ function httpsJson(hostname, path, body, timeoutMs, maxBytes) {
     }, function (res) {
       const chunks = [];
       let size = 0;
-      res.on('data', function (c) {
+      const bodyStream = res.headers['content-encoding']==='gzip' ? res.pipe(require('zlib').createGunzip()) : res;
+      res.on('error',finish);
+      bodyStream.on('data', function (c) {
         size += c.length;
-        if (size < cap) chunks.push(c);
+        if (size > cap) {
+          bodyStream.destroy();res.destroy();
+          finish(new Error('response too large'));
+          return;
+        }
+        chunks.push(c);
       });
-      res.on('end', function () {
+      bodyStream.on('end', function () {
         try { finish(null, JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
         catch (e) { finish(e); }
       });
-      res.on('error', finish);
+      bodyStream.on('error', finish);
     });
     req.on('error', finish);
-    req.setTimeout(timeoutMs || 4000, function () { req.destroy(); finish(new Error('timeout')); });
+    deadline=setTimeout(function () {req.destroy();finish(new Error('timeout'));},timeoutMs || 4000);
     if (signal) signal.addEventListener('abort', onAbort);
     req.write(payload);
     req.end();
@@ -1107,10 +1173,10 @@ async function innertubeChannelVideos(channelId, limit) {
   const id = String(channelId || '').replace(/[^a-zA-Z0-9_-]/g, '');
   if (!id || id.indexOf('UC') !== 0) return [];
   const n = Math.min(Math.max(parseInt(limit, 10) || 16, 1), 40);
-  const key = 'it|ch|' + n + '|' + id;
+  const key = 'it|ch-all|' + id;
   const cached = cacheGet(searchCache, key, 10 * 60 * 1000);
-  if (cached) return cached;
-  return once(key, async function () {
+  if (cached) return cached.slice(0,n).map(it=>({...it}));
+  const rows = await once(key, () => requestContext.run({}, async function () {
     const json = await httpsJson(
       'www.youtube.com',
       '/youtubei/v1/browse?prettyPrint=false',
@@ -1128,10 +1194,11 @@ async function innertubeChannelVideos(channelId, limit) {
         if (!it.avatar && parsed.avatar) it.avatar = parsed.avatar;
       }
     });
-    const out = items.slice(0, n);
+    const out = items.filter(it=>!it.channel_id || it.channel_id===id).slice(0,40);
     if (out.length) cacheSet(searchCache, key, out);
     return out;
-  });
+  }));
+  return rows.slice(0,n).map(it=>({...it}));
 }
 
 async function innertubeChannelMeta(idOrHandle) {
@@ -1348,7 +1415,7 @@ function searchPrintArgs(n, q, offset) {
   return args;
 }
 
-async function searchYoutube(query, limit, offset) {
+async function searchYoutube(query, limit, offset, skipFirst) {
   const q = String(query || '').trim().slice(0, 120);
   if (!q) return [];
   const n = Math.min(Math.max(parseInt(limit, 10) || 24, 1), 30);
@@ -1357,7 +1424,7 @@ async function searchYoutube(query, limit, offset) {
   const cached = cacheGet(searchCache, key, SEARCH_TTL);
   if (cached) return cached;
 
-  if (!off) {
+  if (!off && !skipFirst) {
     try {
       const inn = await innertubeSearch(q, n);
       if (inn && inn.items && inn.items.length) {
@@ -1400,7 +1467,7 @@ async function searchYoutubeWithChannels(query, limit, offset) {
     channels = (inn && inn.channels) || [];
   } catch (e) {}
   if (!items.length) {
-    items = await searchYoutube(q, limit, off);
+    items = await searchYoutube(q, limit, off, true);
   }
   const matched = channelsFromVideos(q, items);
   channels = mergeChannels(channels, matched);
@@ -1458,6 +1525,10 @@ async function videoStat(id) {
   const key = 'vstat|' + id;
   const hit = cacheGet(searchCache, key, 6 * 60 * 60 * 1000);
   if (hit && Object.prototype.hasOwnProperty.call(hit, 'members')) return hit;
+  return once(key, () => requestContext.run({}, () => fetchVideoStat(id,key)));
+}
+
+async function fetchVideoStat(id,key) {
   const json = await httpsJson('www.youtube.com', '/youtubei/v1/player?prettyPrint=false', {
     context: innertubeContext(),
     videoId: id,
@@ -1497,13 +1568,13 @@ async function fillItemStats(items) {
   const found = {};
   var cursor = 0;
   async function worker() {
-    while (cursor < cap.length) {
+    while (cursor < cap.length && !(currentSignal() && currentSignal().aborted)) {
       const id = cap[cursor++];
       try { found[id] = await videoStat(id); } catch (e) { found[id] = null; }
     }
   }
   const jobs = [];
-  const workers = Math.min(4, cap.length);
+  const workers = Math.min(3, cap.length);
   for (var w = 0; w < workers; w++) jobs.push(worker());
   if (jobs.length) await Promise.all(jobs);
   list.forEach(function (it) {
@@ -1526,7 +1597,7 @@ async function cachedChannelFeed(url, limit, offset) {
   const key = 'chfeed|' + offset + '|' + limit + '|' + url;
   const hit = cacheGet(searchCache, key, 10 * 60 * 1000);
   if (hit) return hit;
-  const items = await youtubeFeed(url, limit, 15000, offset);
+  const items = await once(key,()=>requestContext.run({},()=>youtubeFeed(url,limit,15000,offset)));
   if (items && items.length) cacheSet(searchCache, key, items);
   return items || [];
 }
@@ -1769,6 +1840,7 @@ async function youtubeRelated(id, title, limit, extra) {
     return nextAutoplayVideo(channelId, vid, currentTs);
   }
   if (!channelId) return [];
+  if (!offset && channelId.startsWith('UC')) return youtubeChannelVideos(channelId,n,uploader,0,{preview:true});
   try { return await channelNewest(channelId, offset, n, ''); } catch (e) { return []; }
 }
 
@@ -1902,20 +1974,21 @@ async function youtubeChannelVideos(channelId, limit, name, offset, opts) {
   const n = Math.min(Math.max(parseInt(limit, 10) || 4, 1), 40);
   const off = Math.max(0, parseInt(offset, 10) || 0);
   let url = channelPageUrl(channelId);
-  const key = 'ch3|' + off + '|' + n + '|' + (url || ('q:' + (name || channelId || '')));
+  const key = (opts.preview ? 'preview|' : opts.fast ? 'small|' : 'ch3|') + off + '|' + n + '|' + (url || ('q:' + (name || channelId || '')));
   const cached = cacheGet(searchCache, key, 10 * 60 * 1000);
   if (cached) return cached;
   let items = [];
   // Home's first paint asks for a short page. Innertube avoids a 30-video yt-dlp read.
-  if (opts.fast && !off && String(channelId || '').indexOf('UC') === 0) {
+  if (opts.passive && !String(channelId||'').startsWith('UC')) return [];
+  if ((opts.fast || opts.preview) && !off && String(channelId || '').indexOf('UC') === 0) {
     try { items = await innertubeChannelVideos(channelId, n); } catch (e) { items = []; }
     if ((!items || !items.length) && url) {
-      try { items = await youtubeFeed(url, n, 6000, 0); } catch (e) { items = []; }
+      if (!opts.passive) try { items = await once('fallback|'+key,()=>requestContext.run({},()=>youtubeFeed(url,n,10000,0))); } catch (e) { items = []; }
     }
   } else if (String(channelId || '').indexOf('UC') === 0) {
     try { items = await channelNewest(channelId, off, n, ''); } catch (e) { items = []; }
   }
-  if (!opts.fast) {
+  if (!opts.fast && !(opts.preview && !off && String(channelId || '').startsWith('UC'))) {
     if ((!items || !items.length) && !off && String(channelId || '').indexOf('UC') === 0) {
       try { items = await innertubeChannelVideos(channelId, n); } catch (e) { items = []; }
     }
@@ -1931,7 +2004,7 @@ async function youtubeChannelVideos(channelId, limit, name, offset, opts) {
     if (channelId && !it.channel_id) it.channel_id = String(channelId);
     if (name && !it.uploader) it.uploader = name;
   });
-  if ((items && items.length) || !opts.fast) cacheSet(searchCache, key, items || []);
+  if (items && items.length) cacheSet(searchCache, key, items);
   return items || [];
 }
 

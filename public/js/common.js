@@ -183,7 +183,7 @@
             stampLinks();
             mask.className = 'pin-mask';
             revealApp();
-            if (done) done();
+            if (done) done(true);
           } else {
             pin = '';
             render();
@@ -200,7 +200,7 @@
         clearLegacyToken();
         stampLinks();
         revealApp();
-        if (done) done();
+        if (done) done(true);
         return;
       }
       showPin(done);

@@ -80,7 +80,7 @@ function takeFresh(items, skip, seen, keep, reason) {
   const out = [];
   (items || []).forEach(function (it) {
     if (out.length >= keep) return;
-    if (!it || !videoOk(it.id) || skip[it.id] || seen[it.id]) return;
+    if (!it || it.members === true || !videoOk(it.id) || skip[it.id] || seen[it.id]) return;
     seen[it.id] = true;
     out.push(copyItem(it, reason));
   });
@@ -392,18 +392,21 @@ function jobsFor(state, mode) {
   }
   function addChannel(src, kind, bucket) {
     if (!accept(src)) return;
-    const page = mode === 'fast' ? FAST_PAGE : FETCH_CHANNEL;
-    const fast = mode === 'fast';
+    // The passive browse response already contains a full page. Keep it in
+    // the pool to avoid expensive follow-up channel jobs during startup.
+    const page = FETCH_CHANNEL;
+    const fast = mode === 'fast' || mode === 'rest';
     bucket.push({
       kind: kind,
       reason: src.reason,
       src: src,
       pageSize: page,
       run: function () {
-        return media.youtubeChannelVideos(src.channel_id, page, src.name, src.offset, fast ? { fast: true } : {})
+        return media.youtubeChannelVideos(src.channel_id, page, src.name, src.offset, fast ? { fast: true, passive:true } : {})
           .then(function (items) {
             const list = items || [];
-            return { items: list, more: fast && list.length ? true : undefined };
+            if (fast && !list.length) return null;
+            return { items: list, more: fast ? true : undefined };
           });
       },
     });
@@ -477,6 +480,7 @@ function visibleItems(state, skip) {
 }
 
 async function ensure(state, need, skip) {
+  if (state.parked.length && !hasRest(state)) pushBalanced(state, [], false);
   var guard = 0;
   while (guard < 4 && !state.exhausted && visibleItems(state, skip).length < need) {
     guard += 1;
@@ -501,6 +505,7 @@ function readState(key) {
 }
 
 function saveState(key, state) {
+  if (!pools.has(key) && pools.size >= 32) pools.delete(pools.keys().next().value);
   pools.set(key, { ts: Date.now(), state: state });
 }
 
@@ -521,7 +526,9 @@ function enqueue(key, fn) {
 function scheduleWarm(key, pin) {
   enqueue(key, async function () {
     const state = readState(key);
-    if (!state || !hasRest(state)) return null;
+    if (!state) return null;
+    state.warming = false;
+    if (!hasRest(state)) return null;
     const skip = skipIds(favorites.read(pin), history.read(pin));
     await extend(state, skip, 'rest');
     saveState(key, state);
@@ -555,11 +562,11 @@ async function home(pin, limit, offset, opts) {
     const off = Math.max(0, parseInt(offset, 10) || 0);
     const key = String(pin) + '|' + fingerprint(subs, favs);
     const skip = skipIds(favs, history.read(pin));
-    if (opts.stats) {
+    {
       const cached = readState(key);
       if (cached) {
         const peeked = pageFrom(cached, skip, off, n, false);
-        if (!peeked.empty) return { items: peeked.items, more: peeked.more };
+        if (!peeked.empty && (opts.stats || peeked.items.length >= n || (!off && cached.warming) || (cached.exhausted && peeked.items.length))) return { items: peeked.items, more: peeked.more };
       }
     }
     const page = await enqueue(key, async function () {
@@ -574,7 +581,9 @@ async function home(pin, limit, offset, opts) {
       } else if (visible.length < off + n) {
         await ensure(state, off + n, liveSkip);
       }
-      const built = pageFrom(state, liveSkip, off, n, true);
+      if (!hasRest(state) && state.parked.length && visibleItems(state, liveSkip).length < off+n)
+        pushBalanced(state, [], false);
+      const built = pageFrom(state, liveSkip, off, n, !opts.stats);
       if (built.empty) {
         pools.delete(key);
         return null;
