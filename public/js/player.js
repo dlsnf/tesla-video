@@ -515,6 +515,7 @@
   var seekPick = 0;
   var seekTouch = false;
   var seekSent = 0;
+  var seekTarget94 = -1;
   var seekDebounce = null;
   var pendingSeekSec = null;
   var pendingSeekOpts = null;
@@ -6727,6 +6728,17 @@
       player.source.__hookGen === streamGen && !!player.source.__tvMetaSeen && !ended;
   }
 
+  function pausePrefetch93() {
+    // Keep any passive request now serving the visible channel or list.
+    if (subsWarmXhr && !subsWarmPaint && subsWarmId !== selectedCh) {
+      forgetLive(subsWarmXhr);
+      subsWarmXhr = null;
+      subsWarmId = '';
+      subsWarmGen++;
+    }
+    if (watchPrefetchXhr && !listWaiting()) abortWatchListPrefetch();
+  }
+
   function playUrl(src, seek, opts) {
     opts = opts || {};
     attemptedPlaySrc = src || '';
@@ -6768,7 +6780,9 @@
     preview83(null);
     var playSeq = beginPlay();
     preparedNext=null;
-    var listSeq = beginReq();
+    var isSeek93 = sameSrc && skipInfo && opts.manualSeek93;
+    if (isSeek93) pausePrefetch93();
+    var listSeq = isSeek93 ? reqSeq : beginReq();
     var keepPaused = !!opts.keepPaused;
     preservedStageFrame = '';
     var keepEarlyResume = !!opts.keepEarlyResume;
@@ -6837,6 +6851,7 @@
         startAt = at0;
         pipeLegacy = useLegacy;
         startPipes(src0);
+        if (isSeek93) warmOtherChannels();
       }, 0);
       return;
     }
@@ -8424,10 +8439,17 @@
         var readyV = this.video && (rebuffering
           ? rebufferVideoDecodeAt >= prerollAt
           : (stageFrameReady && lastVideoDecodeAt >= prerollAt));
-        // Use actual decoded audio time to qualify a fast start, even at low bitrate.
-        if (readyV && !isLive && !rebuffering && startAt <= 2 && firstPacketAt &&
-            waited >= 0 && waited <= 650 && readyA >= 1.25 && netBytes >= 96 * 1024) {
-          need = 1.25;
+        // Use actual decoded audio after accounting for the lead cut in flushPrerollAudio.
+        if (readyV && !isLive && !rebuffering && firstPacketAt && waited >= 0 &&
+            waited <= 1050 && netBytes >= 96 * 1024) {
+          var usable92 = readyA - Math.max(0, this.video.currentTime);
+          if (waited <= 400 && usable92 >= 1 && usable92 + bufferLeftSec(this.audio,24000) >= 1.6) {
+            need = 1;
+          } else if (waited <= 650 && (usable92 >= 1.25 || (startAt <= 2 && readyA >= 1.25))) {
+            need = 1.25;
+          } else if (usable92 >= 1.8) {
+            need = Math.min(need, 1.8);
+          }
         }
         var fallbackWait = rebuffering ? 8000 : 6000;
         var ready = (readyA >= need && readyV) || (waited > fallbackWait && readyV && readyA >= 1);
@@ -9289,7 +9311,10 @@
     var delta = target - nowPos;
     if (!(delta > 0.2) || delta > BUFFER_SEEK_MAX_SEC) return false;
     if (!(audioAheadSec() > delta + BUFFER_SEEK_MARGIN_SEC)) return false;
-    if (!(videoAheadSec() > delta + BUFFER_SEEK_MARGIN_SEC)) return false;
+    // At variable bit rates byte estimates can understate playable time.
+    // Confirm the target plus the reserve with actual MPEG picture boundaries.
+    if (!(videoAheadSec() > delta + BUFFER_SEEK_MARGIN_SEC) &&
+        !bufferedIntra(player.video, target - startAt + BUFFER_SEEK_MARGIN_SEC + 0.05)) return false;
     var vt = player.video.currentTime;
     var heard = streamHeardRel();
     if (!isFinite(vt)) return false;
@@ -9632,11 +9657,13 @@
     if (duration && sec > duration - 2) sec = Math.max(0, duration - 2);
     seeking = false;
     seekSent = Date.now();
+    seekTarget94 = sec;
     pendingSeekSec = sec;
     pendingSeekOpts = paused ? { keepPaused: true, skipInfo: true } : { skipInfo: true };
     if ($('npTime') && duration) $('npTime').textContent = fmtPlayClock(sec) + ' / ' + fmtPlayClock(duration);
     if (seekDebounce) clearTimeout(seekDebounce);
-    seekDebounce = setTimeout(function () {
+    var timer94 = seekDebounce = setTimeout(function () {
+      if (timer94 !== seekDebounce) return;
       seekDebounce = null;
       var t = pendingSeekSec;
       var o = pendingSeekOpts || { skipInfo: true };
@@ -9674,8 +9701,9 @@
       if (!o.keepPaused) pausePos = -1;
       setStatus(t > 1 ? '지정한 위치로 이동 중...' : '불러오는 중');
       markManualPlaybackRestart(false);
+      o.manualSeek93 = true;
       playUrl(playing, t, o);
-    }, (bufferCoversSeek(sec) || (currentPos() > sec && currentPos()-sec <= 12)) ? 16 : 120);
+    }, (bufferCoversSeek(sec) || (currentPos() > sec && currentPos()-sec <= 12)) ? 16 : 80);
   }
 
   function skipSeconds(delta) {
@@ -11741,7 +11769,8 @@
       previewSeek(Math.max(0, Math.min(1, v / (duration > 0 ? duration : max))));
     };
     $('seek').onchange = function () {
-      if (Date.now() - seekSent < 400) return;
+      // Suppress a duplicate change event, never a new target.
+      if (Date.now() - seekSent < 400 && Math.abs(Number(this.value)-seekTarget94) < 0.5) return;
       if (duration > 0) seekTo(parseFloat(this.value) || 0);
       else finishSeek();
     };

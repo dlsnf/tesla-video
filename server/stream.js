@@ -235,6 +235,18 @@ function startYoutubeSeek(info, start, opts) {
   var v = { url: info.videoUrl, http_headers: info.videoHeaders };
   var a = { url: info.audioUrl, http_headers: info.audioHeaders };
   var target = parseStart(start);
+  // Input-side accurate seek decodes from the preceding keyframe to target.
+  // Keep the original two-stage path for manifests and non-HTTPS inputs.
+  if ([v.url,a.url].every(u=>/^https:/.test(u) && !/m3u8|manifest|[.]mpd/i.test(u))) {
+    const combined = v.url === a.url && headerString(v.http_headers) === headerString(a.http_headers);
+    const fast = ['-hide_banner','-loglevel','warning'];
+    const input = track => netInput(track.url,target,false,track.http_headers,{noRate:true,quick:true});
+    fast.push(...input(v));
+    if (!combined) fast.push(...input(a));
+    fast.push('-map','0:v:0','-map',combined ? '0:a:0' : '1:a:0');
+    fast.push(...encodeTs(info,opts && opts.timestampOffset));
+    return spawnFfmpeg(fast);
+  }
   var coarse = Math.max(0, target - 2);
   var fine = target - coarse;
   var args = ['-hide_banner', '-loglevel', 'warning', '-ss', String(coarse)];
@@ -590,6 +602,7 @@ function attachWsStream(ws, input, quality, start, extra) {
       cur.stdout.on('data', function (chunk) {
         if (!streamDebugSent) {
           const now = Date.now();
+          console.log('TV94 output',legacySeek?'legacy':parseStart(start)>2?'seek':'start',resolvedAt-selectedAt,now-resolvedAt);
           console.log('TV46 first '+(lookup||'unknown')+' '+(resolvedAt-selectedAt)+' '+
             (deniedAt ? deniedAt-resolvedAt : 0)+' '+(recoveredAt && deniedAt ? recoveredAt-deniedAt : 0)+' '+
             (now-(recoveredAt||resolvedAt))+' '+(now-selectedAt));
